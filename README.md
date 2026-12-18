@@ -1,0 +1,42 @@
+# Broan ERV monitor
+
+Read Broan ERV telemetry over a Linux serial adapter and send it to Home Assistant through MQTT discovery. The bridge starts in receive-only mode. It has been used with a Broan B160E75RS, a VTTOUCHW wall control and a DTECH DT-5019 adapter. Other models and adapters need their own validation.
+
+## Start listening
+
+Use a receive-only tap on the existing RS-485 wiring. Check the adapter pinout and follow the passive receiver validation before connecting. The serial settings are 38,400 baud, eight data bits, no parity and one stop bit. The account running the bridge needs read access to the serial device. [Broan passive receiver validation](https://github.com/babgvant/broan_erv_uart/blob/main/docs/validation.md#electrical-bench-procedure)
+
+With Python 3.13 and uv installed, copy the example MQTT config and set the broker URL. For authentication, set `MQTT_USERNAME` and `MQTT_PASSWORD` in that local file. Keep the file private. Use `mqtts://` for a broker that supports TLS.
+
+```sh
+install -m 600 mqtt.example.json mqtt.json
+uv sync --locked
+ls /dev/serial/by-id/
+uv run --locked python monitor.py --config mqtt.json /dev/ttyUSB0
+```
+
+Replace `/dev/ttyUSB0` with the adapter's persistent path when one is available. Enable MQTT in Home Assistant and look for Broan ERV under the MQTT integration. Use one bridge per broker. The current client ID and discovery topics are shared.
+
+With the touchscreen on its home screen, the bridge can see mode, intake temperature, controller temperature and humidity, and some diagnostics. The airflow adjustment screen exposes actual airflow and the last reported airflow targets. Telemetry depends on which registers the ERV and wall control exchange.
+
+A [sample systemd unit](broan-erv-monitor.service.example) is included for passive operation. Adjust its user, file locations and serial path for the installation.
+
+## Experimental active reads
+
+Use this only on a setup where the receive-only baseline is working. An active connection requires a supported transmit path. The tested FTDI adapter used a 1 ms receive latency setting during active tests. Check that normal touchscreen operation continues under supervision before leaving polling enabled.
+
+```sh
+uv run --locked python monitor.py --config mqtt.json --enable-probes /dev/ttyUSB0
+```
+
+This adds a Refresh airflow and RPM button in Home Assistant. Add `--poll-interval 300` to request a sample roughly every five minutes. Each refresh reads supply and exhaust CFM, both fan speeds and ERV-reported watts in separate touchscreen handoff windows. The bridge waits for normal touchscreen exchanges after each read. Reads share a 60-second cooldown measured from the last transmission.
+
+During testing, multi-register replies were sometimes corrupted when the touchscreen resumed transmitting. The bridge sends one register per request. A recovery lock stops its transmissions for the rest of the process. If a lock occurs, check the touchscreen and stop the monitor before attempting to recover the setup. Restarting the monitor clears its own lock and leaves the touchscreen's state to the hardware.
+
+## Development
+
+```sh
+uv run --locked python -m unittest -v
+```
+
+Protocol references include [Nathan Spitko's protocol notes](https://spitko.net/2025/08/08/Reverse-Engineering-an-ERV/), [the passive monitor register map](https://github.com/babgvant/broan_erv_uart/blob/main/docs/protocol.md) and [Kodey's register observations](https://community.home-assistant.io/t/venmar-vanee-broan-erv-hvac-controller-output/339770/90). Distributed under the [MIT license](LICENSE).
