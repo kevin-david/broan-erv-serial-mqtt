@@ -1,4 +1,4 @@
-# Broan ERV monitor
+# Broan ERV Serial MQTT
 
 Read Broan ERV telemetry over a Linux serial adapter and send it to Home Assistant through MQTT discovery. The bridge starts in receive-only mode. The original installation runs on a Broan B160E75RS with a VTTOUCHW wall control and a DTECH DT-5019 adapter. The standalone release candidate has been tested with simulated serial traffic and MQTT. Hardware validation of this build is pending.
 
