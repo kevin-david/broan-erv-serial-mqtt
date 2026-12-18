@@ -37,6 +37,44 @@ class ProtocolTests(unittest.TestCase):
 
 
 class PollingTests(unittest.TestCase):
+    def test_refresh_uses_five_handoffs_and_waits_for_touchscreen_recovery(self):
+        refresh = monitor.MeasurementRefresh()
+        refresh.mode, refresh.mode_at = "Medium", 10.0
+        refresh.touch_reads = 3
+        refresh.request(10.0)
+
+        for index, (register, name) in enumerate(monitor.PROBE_REGISTERS.items()):
+            now = 10.1 + index * 0.2
+            with (
+                self.subTest(register=register),
+                patch.object(monitor.select, "select", return_value=([], [], [])),
+                patch.object(monitor.os, "write", side_effect=lambda _fd, packet: len(packet)) as write,
+            ):
+                self.assertIsNone(refresh.tick(1, now, bytearray()))
+                write.assert_not_called()
+                refresh.observe(bytes.fromhex("01 10 12 01 01 04 d8 04"), now, {})
+                refresh.observe(bytes.fromhex("01 12 10 01 01 05 d7 04"), now + 0.001, {})
+                self.assertIsNone(refresh.tick(1, now + 0.007, bytearray()))
+                packet = write.call_args.args[1]
+                self.assertEqual(packet[1:3], bytes.fromhex("10 13"))
+                self.assertEqual(packet[5:-2], bytes.fromhex(f"20 {register}"))
+                frame = reply(bytes.fromhex(f"21 {register} 04") + struct.pack("<f", 123.0))
+                refresh.observe(frame, now + 0.04, dict(monitor.readings(frame)))
+                for exchange in range(3):
+                    at = now + 0.05 + exchange * 0.01
+                    refresh.observe(bytes.fromhex("01 10 12 01 03 20 07 20 93 04"), at, {})
+                    refresh.observe(bytes.fromhex("01 12 10 01 03 21 07 20 92 04"), at + 0.001,
+                                    {"active_mode": "Medium"})
+                    if exchange < 2:
+                        self.assertIsNone(refresh.tick(1, at + 0.002, bytearray()))
+                result = refresh.tick(1, now + 0.08, bytearray())
+                if name != "power_draw":
+                    self.assertIsNone(result)
+                write.assert_called_once()
+
+        self.assertEqual(result, dict.fromkeys(monitor.PROBE_REGISTERS.values(), 123.0))
+        self.assertEqual(refresh.status, "Refreshed")
+
     def test_recovery_failure_blocks_further_reads(self):
         refresh = monitor.MeasurementRefresh()
         refresh.pending = ["0510"]

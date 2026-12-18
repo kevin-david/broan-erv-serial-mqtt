@@ -1,12 +1,12 @@
 # Broan ERV monitor
 
-Read Broan ERV telemetry over a Linux serial adapter and send it to Home Assistant through MQTT discovery. The bridge starts in receive-only mode. It has been used with a Broan B160E75RS, a VTTOUCHW wall control and a DTECH DT-5019 adapter. Other models and adapters need their own validation.
+Read Broan ERV telemetry over a Linux serial adapter and send it to Home Assistant through MQTT discovery. The bridge starts in receive-only mode. The original installation runs on a Broan B160E75RS with a VTTOUCHW wall control and a DTECH DT-5019 adapter. The standalone release candidate has been tested with simulated serial traffic and MQTT. Hardware validation of this build is pending.
 
 ## Start listening
 
 Use a receive-only tap on the existing RS-485 wiring. Check the adapter pinout and follow the passive receiver validation before connecting. The serial settings are 38,400 baud, eight data bits, no parity and one stop bit. The account running the bridge needs read access to the serial device. [Broan passive receiver validation](https://github.com/babgvant/broan_erv_uart/blob/main/docs/validation.md#electrical-bench-procedure)
 
-With Python 3.13 and uv installed, copy the example MQTT config and set the broker URL. For authentication, set `MQTT_USERNAME` and `MQTT_PASSWORD` in that local file. Keep the file private. Use `mqtts://` for a broker that supports TLS.
+With Python 3.13 or newer and uv installed, copy the example MQTT config and set the broker URL. For authentication, set `MQTT_USERNAME` and `MQTT_PASSWORD` in that local file. Keep the file private. Use `mqtts://` for a broker that supports TLS.
 
 ```sh
 install -m 600 mqtt.example.json mqtt.json
