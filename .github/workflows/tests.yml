@@ -22,19 +22,7 @@ jobs:
       - run: uv run --locked --python "${{ matrix.python }}" ruff format --check
       - run: uv run --locked --python "${{ matrix.python }}" ruff check
       - run: uv run --locked --python "${{ matrix.python }}" ty check --error-on-warning
-      - name: Reject direct isinstance calls
-        run: |
-          python3 - <<'PYTHON'
-          import ast
-          import subprocess
-          from pathlib import Path
-
-          files = subprocess.check_output(["git", "ls-files", "-z", "*.py"]).decode().split("\0")
-          for name in filter(None, files):
-              for node in ast.walk(ast.parse(Path(name).read_bytes())):
-                  if isinstance(node, ast.Name) and node.id == "isinstance":
-                      raise SystemExit(f"{name}:{node.lineno}: use typed decoding instead of isinstance")
-          PYTHON
+      - run: uv run --locked --python "${{ matrix.python }}" python check_types.py
       - name: Install MQTT broker for integration tests
         run: sudo apt-get update && sudo apt-get install -y mosquitto
       - run: uv run --locked --python "${{ matrix.python }}" python -m unittest -v
