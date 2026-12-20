@@ -38,13 +38,18 @@ class ProtocolTests(unittest.TestCase):
 
 class PollingTests(unittest.TestCase):
     def test_refresh_uses_five_handoffs_and_waits_for_touchscreen_recovery(self):
+        for missing in (None, "exhaust_fan_speed", "supply_fan_speed"):
+            with self.subTest(missing=missing):
+                self.run_refresh(missing)
+
+    def run_refresh(self, missing):
         refresh = monitor.MeasurementRefresh()
         refresh.mode, refresh.mode_at = "Medium", 10.0
         refresh.touch_reads = 3
         refresh.request(10.0)
 
         for index, (register, name) in enumerate(monitor.PROBE_REGISTERS.items()):
-            now = 10.1 + index * 0.2
+            now = 10.1 + index * 0.7
             with (
                 self.subTest(register=register),
                 patch.object(monitor.select, "select", return_value=([], [], [])),
@@ -59,7 +64,8 @@ class PollingTests(unittest.TestCase):
                 self.assertEqual(packet[1:3], bytes.fromhex("10 13"))
                 self.assertEqual(packet[5:-2], bytes.fromhex(f"20 {register}"))
                 frame = reply(bytes.fromhex(f"21 {register} 04") + struct.pack("<f", 123.0))
-                refresh.observe(frame, now + 0.04, dict(monitor.readings(frame)))
+                if name != missing:
+                    refresh.observe(frame, now + 0.04, dict(monitor.readings(frame)))
                 for exchange in range(3):
                     at = now + 0.05 + exchange * 0.01
                     refresh.observe(bytes.fromhex("01 10 12 01 03 20 07 20 93 04"), at, {})
@@ -68,12 +74,21 @@ class PollingTests(unittest.TestCase):
                     if exchange < 2:
                         self.assertIsNone(refresh.tick(1, at + 0.002, bytearray()))
                 result = refresh.tick(1, now + 0.08, bytearray())
+                if name == missing:
+                    self.assertIsNone(result)
+                    self.assertEqual(refresh.pending[0], register)
+                    result = refresh.tick(1, now + 0.55, bytearray())
                 if name != "power_draw":
                     self.assertIsNone(result)
                 write.assert_called_once()
 
-        self.assertEqual(result, dict.fromkeys(monitor.PROBE_REGISTERS.values(), 123.0))
-        self.assertEqual(refresh.status, "Refreshed")
+        self.assertEqual(result, {key: 123.0 for key in monitor.PROBE_REGISTERS.values() if key != missing})
+        expected_status = {
+            None: "Refreshed",
+            "exhaust_fan_speed": "Partial refresh; supply pair complete",
+            "supply_fan_speed": "Partial refresh; supply pair incomplete",
+        }
+        self.assertEqual(refresh.status, expected_status[missing])
 
     def test_recovery_failure_blocks_further_reads(self):
         refresh = monitor.MeasurementRefresh()

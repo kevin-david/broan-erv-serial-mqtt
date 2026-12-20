@@ -37,7 +37,7 @@ Use this only on a setup where the receive-only baseline is working. An active c
 uv run --locked python monitor.py --config mqtt.json --enable-probes /dev/ttyUSB0
 ```
 
-This adds a Refresh airflow and RPM button in Home Assistant. Add `--poll-interval 300` to request a sample roughly every five minutes. Each refresh reads supply and exhaust CFM, both fan speeds and ERV-reported watts in separate touchscreen handoff windows. The bridge waits for normal touchscreen exchanges after each read. Reads share a 60-second cooldown measured from the last transmission.
+This adds a Refresh airflow and RPM button in Home Assistant. Add `--poll-interval 300` to request a sample roughly every five minutes. Each refresh reads supply and exhaust CFM, both fan speeds and ERV-reported watts in separate touchscreen handoff windows. The bridge waits for normal touchscreen exchanges after each read. If one reply is missed and those exchanges resume, the bridge continues and publishes the readings it received. Missing readings expire on their usual timer. Reads share a 60-second cooldown measured from the last transmission.
 
 During testing, multi-register replies were sometimes corrupted when the touchscreen resumed transmitting. The bridge sends one register per request. A recovery lock stops its transmissions for the rest of the process. If a lock occurs, check the touchscreen and stop the monitor before attempting to recover the setup. Restarting the monitor clears its own lock and leaves the touchscreen's state to the hardware.
 

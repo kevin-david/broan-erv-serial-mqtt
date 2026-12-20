@@ -229,6 +229,22 @@ class MeasurementRefresh:
         self.sent = None
         self.status = status
 
+    def finish_sample(self):
+        sample = self.sample.copy()
+        missing = PROBE_REGISTERS.values() - sample.keys()
+        if missing:
+            print(f"Refresh missing: {', '.join(sorted(missing))}", flush=True)
+        if not missing:
+            status = "Refreshed"
+        elif {"supply_airflow", "supply_fan_speed"} <= sample.keys():
+            status = "Partial refresh; supply pair complete"
+        elif sample:
+            status = "Partial refresh; supply pair incomplete"
+        else:
+            status = "No readings; touchscreen recovered"
+        self.finish(status)
+        return sample
+
     def request(self, now):
         if self.locked or self.pending:
             return
@@ -291,23 +307,19 @@ class MeasurementRefresh:
                 if self.mode_changed:
                     self.finish("Mode changed; refresh canceled")
                     return
-                if key not in self.sample:
-                    sample = self.sample.copy() if self.pending[0] == POWER_REGISTER else None
-                    self.finish(f"No {key.replace('_', ' ')} reply; touchscreen recovered")
-                    return sample
                 self.pending.pop(0)
                 self.sent = None
                 if self.pending:
                     self.status = "Waiting for handoff"
                 else:
-                    sample = self.sample.copy()
-                    self.finish("Refreshed")
-                    return sample
+                    return self.finish_sample()
             elif now - self.sent >= 3:
                 self.locked = True
                 self.finish("Locked: touchscreen did not recover")
             return
         if now >= self.deadline:
+            if self.sample:
+                return self.finish_sample()
             self.finish("No eligible handoff")
             return
         if (
