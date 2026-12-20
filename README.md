@@ -1,6 +1,6 @@
 # Broan ERV Serial MQTT
 
-Send telemetry from a Broan ERV to Home Assistant through MQTT discovery. The bridge runs on a Linux host with a USB serial adapter. The example configuration is receive-only.
+Send telemetry from a Broan ERV to Home Assistant through MQTT discovery. The bridge runs on a Linux host with a USB serial/RS-485 adapter, since I already had that instead of a spare ESP32 with the required serial hardware.
 
 ## Tested hardware
 
@@ -38,19 +38,19 @@ The [sample systemd unit](broan-erv-monitor.service.example) uses the same setti
 
 ## Experimental active reads
 
-First confirm that receive-only capture works. Stop the bridge and power down the ERV before moving the DT-5019 connections. Move the signal pair to DB9 pins 1 and 2 using the polarity in the adapter manual. Keep the wall controller connected and keep the existing termination. Power up the ERV and confirm that the touchscreen still works. The tested FTDI adapter used a 1 ms receive latency setting.
+First confirm that receive-only capture works, if you have an applicable controller. Power down the ERV and unplug the serial adapter before moving any connections. Move the signal pair to DB9 pins 1 and 2 using the polarity in the adapter manual. Keep the wall controller connected and keep the existing termination. Power up the ERV and confirm that the touchscreen still works. The tested FTDI adapter used a 1 ms receive latency setting.
 
 Set `polling.enabled = true` in `settings.toml` and restart the bridge. The service account now needs read and write access to the port. Use the **Refresh airflow and RPM** button in Home Assistant. Leave `polling.interval_seconds = 0` for manual refresh only. To poll every five minutes, set it to `300`. Check that the touchscreen still works while the bridge polls.
 
 Each refresh reads supply airflow, exhaust airflow, both fan speeds, and ERV power. The bridge sends one request per touchscreen handoff. It waits for normal touchscreen traffic before sending another request. If it misses one reply and the touchscreen traffic resumes, the bridge keeps going and publishes the values it received. A missing value expires on its usual timer. Manual and scheduled refreshes share a 60-second cooldown after the last request.
 
-Two of four four-register trials returned valid replies when the request started about 3 ms after the handoff acknowledgement. A five-register trial failed its checksum and contained bytes that matched a touchscreen request. The captures suggest that the touchscreen and ERV sometimes transmit at the same time.
+Two of four four-register trials returned valid replies when the request started about 3 ms after the handoff acknowledgement. A five-register trial failed its checksum and contained bytes that matched a touchscreen request. The captures suggest that the touchscreen and ERV sometimes transmit at the same time, thus, we stick to single register reads in this configuration.
 
 If the bridge reports a recovery lock, it stops transmitting until it restarts. Stop the bridge and check the touchscreen before restarting it.
 
 ## Platform support
 
-The serial protocol can run on other platforms. This bridge uses POSIX terminal settings and checks serial readiness through `select()`. We test it on Linux. [pySerial](https://pyserial.readthedocs.io/en/latest/pyserial_api.html) can open ports on Linux, macOS, and Windows. A port of this bridge would also need to handle readiness and exclusive access on the target OS and verify active-read timing on a real bus.
+The serial protocol can run on other platforms. This bridge uses POSIX terminal settings and checks serial readiness through `select()` and I run it on Linux. [pySerial](https://pyserial.readthedocs.io/en/latest/pyserial_api.html) can open ports on Linux, macOS, and Windows. A port of this bridge would also need to handle readiness and exclusive access on the target OS and verify active-read timing on a real bus.
 
 ## Development
 
