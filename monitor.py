@@ -1,4 +1,5 @@
 """Publish observed Broan replies to Home Assistant over MQTT."""
+
 import argparse
 import fcntl
 import json
@@ -12,11 +13,15 @@ import termios
 import threading
 import time
 import tty
+from collections.abc import Iterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
 import paho.mqtt.client as mqtt
+
+type Reading = str | int | float
 
 DEVICE = "broan_b160e75rs"
 ROOT = f"erv/{DEVICE}"
@@ -62,22 +67,24 @@ PROBE_REGISTERS = {register: FIELDS[register][1] for register in PROBE_ORDER}
 TOUCHSCREEN_READINGS = {"0450", "0550"}
 
 
-def publish_target(client, key, value, timestamp):
-    payload = json.dumps({
-        "value": value,
-        "last_reported_at": timestamp,
-        "timestamp_source": "Serial observation",
-    })
+def publish_target(client: mqtt.Client, key: str, value: Reading, timestamp: str) -> mqtt.MQTTMessageInfo:
+    payload = json.dumps(
+        {
+            "value": value,
+            "last_reported_at": timestamp,
+            "timestamp_source": "Serial observation",
+        }
+    )
     return client.publish(f"{ROOT}/last_reported/{key}", payload, qos=1, retain=True)
 
 
-def discovery(client, reason, poll_interval, probes_enabled):
+def discovery(client: mqtt.Client, reason: mqtt.ReasonCode, poll_interval: int, probes_enabled: bool) -> None:
     if reason.is_failure:
         print(f"MQTT connection refused: {reason}", file=sys.stderr, flush=True)
         return
     client.publish(AVAILABILITY, "offline", qos=1, retain=True)
     for name, key, unit, expiry in FIELDS.values():
-        config = {
+        config: dict[str, object] = {
             "name": name,
             "unique_id": f"{DEVICE}_{key}",
             "device": DEVICE_INFO,
@@ -97,7 +104,7 @@ def discovery(client, reason, poll_interval, probes_enabled):
             if poll_interval and key in PROBE_REGISTERS.values():
                 expiry = poll_interval + POLL_EXPIRY_GRACE_SECONDS
             config.update(state_topic=f"{ROOT}/{key}", availability_topic=AVAILABILITY, expire_after=expiry)
-        if unit:
+        if unit is not None:
             config.update(unit_of_measurement=unit, state_class="measurement")
         if unit == "°C":
             config.update(device_class="temperature", suggested_display_precision=1)
@@ -129,22 +136,35 @@ def discovery(client, reason, poll_interval, probes_enabled):
         client.publish(f"homeassistant/sensor/{DEVICE}/{key}/config", json.dumps(config), qos=1, retain=True)
     if not probes_enabled:
         return
-    for kind, key, config in (
-        ("button", "refresh_airflow", {
-            "name": "Refresh airflow and RPM", "icon": "mdi:refresh",
-            "command_topic": REFRESH, "retain": False, "qos": 0,
-        }),
-        ("sensor", "probe_status", {
-            "name": "Serial refresh status", "state_topic": PROBE_STATUS,
-            "entity_category": "diagnostic",
-        }),
-    ):
+    commands: tuple[tuple[str, str, dict[str, object]], ...] = (
+        (
+            "button",
+            "refresh_airflow",
+            {
+                "name": "Refresh airflow and RPM",
+                "icon": "mdi:refresh",
+                "command_topic": REFRESH,
+                "retain": False,
+                "qos": 0,
+            },
+        ),
+        (
+            "sensor",
+            "probe_status",
+            {
+                "name": "Serial refresh status",
+                "state_topic": PROBE_STATUS,
+                "entity_category": "diagnostic",
+            },
+        ),
+    )
+    for kind, key, config in commands:
         config.update(unique_id=f"{DEVICE}_{key}", device=DEVICE_INFO, availability_topic=AVAILABILITY)
         client.publish(f"homeassistant/{kind}/{DEVICE}/{key}/config", json.dumps(config), qos=1, retain=True)
     client.subscribe(REFRESH, qos=0)
 
 
-def frames(buffer):
+def frames(buffer: bytearray) -> Iterator[bytes]:
     while len(buffer) >= 7:
         if buffer[0] != 1 or buffer[3] != 1:
             del buffer[0]
@@ -160,7 +180,7 @@ def frames(buffer):
         yield frame
 
 
-def readings(frame):
+def readings(frame: bytes) -> Iterator[tuple[str, Reading]]:
     touchscreen_write = frame[1:3] == b"\x10\x12" and frame[5] == 0x40
     erv_reply = frame[2] == 0x10 and frame[5] == 0x21
     if not (touchscreen_write or erv_reply):
@@ -168,12 +188,12 @@ def readings(frame):
     cursor = 6
     decoded = []
     while cursor + 3 <= len(frame) - 2:
-        register = frame[cursor:cursor + 2].hex()
+        register = frame[cursor : cursor + 2].hex()
         length = frame[cursor + 2]
         end = cursor + 3 + length
         if end > len(frame) - 2:
             return
-        raw = frame[cursor + 3:end]
+        raw = frame[cursor + 3 : end]
         cursor = end
         if register not in FIELDS or (register in TOUCHSCREEN_READINGS) != touchscreen_write:
             continue
@@ -188,7 +208,7 @@ def readings(frame):
                 value = count
             else:
                 value = "OK" if count == 0xFFFFFFFF else f"W{count}"
-        elif FIELDS[register][2] and length == 4:
+        elif FIELDS[register][2] is not None and length == 4:
             value = struct.unpack("<f", raw)[0]
             if register in FAN_SPEED or register == POWER_REGISTER:
                 if not math.isfinite(value) or value < 0:
@@ -208,28 +228,28 @@ def readings(frame):
 class MeasurementRefresh:
     """One request at a time, with a fresh touchscreen handoff for each read."""
 
-    def __init__(self):
-        self.mode = None
+    def __init__(self) -> None:
+        self.mode: str | None = None
         self.mode_at = self.last_sent = float("-inf")
-        self.passive = {}
-        self.pending = []
+        self.passive: dict[str, tuple[float, Reading]] = {}
+        self.pending: list[str] = []
         self.deadline = 0
-        self.sent = None
-        self.sample = {}
+        self.sent: float | None = None
+        self.sample: dict[str, Reading] = {}
         self.mode_changed = False
         self.touch_reads = 0
         self.touch_pending = self.yielded = False
-        self.handoff = None
+        self.handoff: float | None = None
         self.locked = False
         self.status = "Ready"
 
-    def finish(self, status):
+    def finish(self, status: str) -> None:
         self.pending.clear()
         self.sample.clear()
         self.sent = None
         self.status = status
 
-    def finish_sample(self):
+    def finish_sample(self) -> dict[str, Reading]:
         sample = self.sample.copy()
         missing = PROBE_REGISTERS.values() - sample.keys()
         if missing:
@@ -245,7 +265,7 @@ class MeasurementRefresh:
         self.finish(status)
         return sample
 
-    def request(self, now):
+    def request(self, now: float) -> dict[str, Reading] | None:
         if self.locked or self.pending:
             return
         if all(key in self.passive and now - self.passive[key][0] < 2 for key in PROBE_REGISTERS.values()):
@@ -261,15 +281,13 @@ class MeasurementRefresh:
             self.deadline = now + 10
             self.status = "Queued"
 
-    def observe(self, frame, now, decoded):
+    def observe(self, frame: bytes, now: float, decoded: dict[str, Reading]) -> None:
         target, sender = frame[1:3]
         payload = frame[5:-2]
         was_yielded = self.yielded
         self.yielded = sender == 0x12 and target == 0x10 and payload == b"\x04"
         self.handoff = None
-        if (sender == 0x13 or target == 0x13) and (
-            self.sent is None or sender != 0x10 or target != 0x13
-        ):
+        if (sender == 0x13 or target == 0x13) and (self.sent is None or sender != 0x10 or target != 0x13):
             self.locked = True
             self.finish("Locked: probe address in use")
         if sender == 0x12 and target == 0x10 and payload[:1] == b"\x20":
@@ -279,7 +297,7 @@ class MeasurementRefresh:
                 self.touch_reads += 1
             self.touch_pending = False
             for key, value in decoded.items():
-                if key == "active_mode":
+                if key == "active_mode" and isinstance(value, str):
                     if self.mode != value:
                         self.passive.clear()
                         if self.pending and self.sent is None:
@@ -296,7 +314,7 @@ class MeasurementRefresh:
         if was_yielded and sender == 0x10 and target == 0x12 and payload == b"\x05" and not self.touch_pending:
             self.handoff = now
 
-    def tick(self, fd, now, buffer):
+    def tick(self, fd: int, now: float, buffer: bytearray) -> dict[str, Reading] | None:
         if not self.pending:
             if self.status == "Probe cooldown" and now - self.last_sent >= PROBE_COOLDOWN_SECONDS:
                 self.status = "Ready"
@@ -323,9 +341,13 @@ class MeasurementRefresh:
             self.finish("No eligible handoff")
             return
         if (
-            self.handoff is None or not 0.005 <= now - self.handoff <= 0.008
-            or now - self.mode_at > 3 or self.touch_reads < 3
-            or self.touch_pending or buffer or select.select([fd], [], [], 0)[0]
+            self.handoff is None
+            or not 0.005 <= now - self.handoff <= 0.008
+            or now - self.mode_at > 3
+            or self.touch_reads < 3
+            or self.touch_pending
+            or buffer
+            or select.select([fd], [], [], 0)[0]
         ):
             return
         request = bytes((1, 0x10, 0x13, 1, 3, 0x20)) + bytes.fromhex(self.pending[0])
@@ -343,13 +365,14 @@ class MeasurementRefresh:
         self.finish("Locked: serial write failed")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("serial_port", help="Linux serial device path")
     parser.add_argument("--config", type=Path, required=True, help="MQTT settings JSON file")
     parser.add_argument("--enable-probes", action="store_true", help="allow manual serial reads")
-    parser.add_argument("--poll-interval", type=int, default=0, metavar="SECONDS",
-                        help="schedule serial reads (0 or at least 60)")
+    parser.add_argument(
+        "--poll-interval", type=int, default=0, metavar="SECONDS", help="schedule serial reads (0 or at least 60)"
+    )
     args = parser.parse_args()
     poll_interval = args.poll_interval
     if poll_interval != 0 and poll_interval < PROBE_COOLDOWN_SECONDS:
@@ -376,20 +399,24 @@ def main():
     if broker.scheme == "mqtts":
         client.tls_set()
     client.will_set(AVAILABILITY, "offline", qos=1, retain=True)
-    requests = queue.Queue(maxsize=1)
+    requests: queue.Queue[bool] = queue.Queue(maxsize=1)
     connected = threading.Event()
 
-    def on_connect(client, _userdata, _flags, reason, _properties):
+    def on_connect(
+        client: mqtt.Client,
+        _userdata: object,
+        _flags: mqtt.ConnectFlags,
+        reason: mqtt.ReasonCode,
+        _properties: mqtt.Properties | None,
+    ) -> None:
         discovery(client, reason, poll_interval, args.enable_probes)
         if not reason.is_failure:
             connected.set()
 
-    def on_message(_client, _userdata, message):
+    def on_message(_client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
         if message.topic == REFRESH and message.payload == b"PRESS" and not message.retain:
-            try:
+            with suppress(queue.Full):
                 requests.put_nowait(True)
-            except queue.Full:
-                pass
 
     if args.enable_probes:
         client.on_message = on_message
@@ -408,7 +435,8 @@ def main():
     refresh = MeasurementRefresh()
     last_serial = time.monotonic()
     next_poll = last_serial + PROBE_COOLDOWN_SECONDS if poll_interval else float("inf")
-    last_publish = {}
+    last_publish: dict[str, tuple[float, Reading]] = {}
+    last_status = None
     while True:
         now = time.monotonic()
         if now - last_serial > 30:
@@ -419,6 +447,7 @@ def main():
         if connected.is_set():
             connected.clear()
             last_publish.clear()
+            last_status = None
         scheduled = now >= max(next_poll, refresh.last_sent + PROBE_COOLDOWN_SECONDS)
         if scheduled:
             next_poll = now + poll_interval
@@ -435,14 +464,18 @@ def main():
             if scheduled:
                 print(f"Scheduled airflow and RPM: {refresh.status}", flush=True)
         sample = refresh.tick(fd, now, buffer) or sample
-        if sample and client.is_connected():
+        if sample is not None and client.is_connected():
             for key, value in sample.items():
                 if client.publish(f"{ROOT}/{key}", str(value)).rc == mqtt.MQTT_ERR_SUCCESS:
                     last_publish[key] = (now, value)
-        if (args.enable_probes and client.is_connected() and "availability" in last_publish
-                and last_publish.get("probe_status") != refresh.status):
-            if client.publish(PROBE_STATUS, refresh.status).rc == mqtt.MQTT_ERR_SUCCESS:
-                last_publish["probe_status"] = refresh.status
+        if (
+            args.enable_probes
+            and client.is_connected()
+            and "availability" in last_publish
+            and last_status != refresh.status
+            and client.publish(PROBE_STATUS, refresh.status).rc == mqtt.MQTT_ERR_SUCCESS
+        ):
+            last_status = refresh.status
         timeout = 0.1
         if refresh.pending and refresh.sent is None and refresh.handoff is not None:
             until_send = refresh.handoff + 0.005 - time.monotonic()
@@ -464,9 +497,11 @@ def main():
             if not client.is_connected():
                 last_publish.clear()
                 continue
-            if now - last_publish.get("availability", (0, None))[0] >= 10:
-                if client.publish(AVAILABILITY, "online", qos=1, retain=True).rc == mqtt.MQTT_ERR_SUCCESS:
-                    last_publish["availability"] = (now, "online")
+            if (
+                now - last_publish.get("availability", (0, None))[0] >= 10
+                and client.publish(AVAILABILITY, "online", qos=1, retain=True).rc == mqtt.MQTT_ERR_SUCCESS
+            ):
+                last_publish["availability"] = (now, "online")
             for key, value in values.items():
                 previous_time, previous_value = last_publish.get(key, (0, None))
                 if key.endswith("_target"):
@@ -476,9 +511,10 @@ def main():
                             last_publish[key] = (now, value)
                 else:
                     changed_status = (key in MODE_OPTIONS or key == "warning_code") and value != previous_value
-                    if now - previous_time >= 10 or changed_status:
-                        if client.publish(f"{ROOT}/{key}", str(value)).rc == mqtt.MQTT_ERR_SUCCESS:
-                            last_publish[key] = (now, value)
+                    if (now - previous_time >= 10 or changed_status) and client.publish(
+                        f"{ROOT}/{key}", str(value)
+                    ).rc == mqtt.MQTT_ERR_SUCCESS:
+                        last_publish[key] = (now, value)
 
 
 if __name__ == "__main__":
