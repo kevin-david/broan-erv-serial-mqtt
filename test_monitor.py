@@ -1,4 +1,3 @@
-import json
 import os
 import pty
 import queue
@@ -72,21 +71,30 @@ class PassiveBridgeTest(unittest.TestCase):
             self.addCleanup(client.disconnect)
             self.assertTrue(subscribed.wait(5), "MQTT subscription did not start")
 
-            config = config_dir / "mqtt.json"
-            config.write_text(
-                json.dumps(
-                    {
-                        "MQTT_URL": f"mqtt://127.0.0.1:{port}",
-                        "device": {"name": "Attic ERV", "manufacturer": "Broan", "model": "B160E75RS", "id": "attic"},
-                    }
-                )
-            )
             master, slave = pty.openpty()
             self.addCleanup(os.close, master)
             self.addCleanup(os.close, slave)
-            bridge = subprocess.Popen(
-                [sys.executable, str(Path(monitor.__file__)), "--config", str(config), os.ttyname(slave)],
+            config = config_dir / "settings.toml"
+            config.write_text(
+                f"""
+[mqtt]
+url = "mqtt://127.0.0.1:{port}"
+
+[device]
+id = "attic"
+name = "Attic ERV"
+manufacturer = "Broan"
+model = "B160E75RS"
+
+[serial]
+port = "{os.ttyname(slave)}"
+
+[polling]
+enabled = false
+interval_seconds = 0
+"""
             )
+            bridge = subprocess.Popen([sys.executable, str(Path(monitor.__file__)), "--config", str(config)])
             self.addCleanup(stop_process, bridge)
 
             discovery_topic = "homeassistant/sensor/attic/power_draw/config"
@@ -130,13 +138,18 @@ class PollingScenarioTest(unittest.TestCase):
     def test_poll_continues_after_missed_exhaust_reply_and_publishes_other_values(self) -> None:
         self.assertEqual(
             self.run_poll(stall=False),
-            {"supply_airflow": 70.0, "exhaust_airflow": 55.0, "supply_fan_speed": 1800.0, "power_draw": 45.0},
+            {
+                monitor.Register.SUPPLY_AIRFLOW: 70.0,
+                monitor.Register.EXHAUST_AIRFLOW: 55.0,
+                monitor.Register.SUPPLY_FAN_SPEED: 1800.0,
+                monitor.Register.POWER: 45.0,
+            },
         )
 
     def test_poll_stops_transmitting_when_touchscreen_does_not_resume(self) -> None:
         self.assertIsNone(self.run_poll(stall=True))
 
-    def run_poll(self, *, stall: bool) -> dict[str, monitor.Reading] | None:
+    def run_poll(self, *, stall: bool) -> monitor.Measurements | None:
         refresh = monitor.MeasurementRefresh()
         mode_request = packet(0x10, 0x12, bytes.fromhex("20 07 20"))
         medium = packet(0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00"))

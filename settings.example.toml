@@ -1,0 +1,17 @@
+[mqtt]
+url = "mqtt://localhost:1883"
+# username = "erv-monitor"
+# password = "your-password"
+
+[device]
+id = "broan_b160e75rs"
+name = "Broan ERV"
+manufacturer = "Broan"
+model = "B160E75RS"
+
+[serial]
+port = "/dev/ttyUSB0"
+
+[polling]
+enabled = false
+interval_seconds = 0

@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 mqtt.json
+settings.toml

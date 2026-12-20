@@ -7,7 +7,7 @@ Wants=network-online.target
 User=erv-monitor
 SupplementaryGroups=dialout
 WorkingDirectory=/opt/broan-erv-monitor
-ExecStart=/opt/broan-erv-monitor/.venv/bin/python /opt/broan-erv-monitor/monitor.py --config /etc/broan-erv-monitor/mqtt.json /dev/ttyUSB0
+ExecStart=/opt/broan-erv-monitor/.venv/bin/python /opt/broan-erv-monitor/monitor.py --config /etc/broan-erv-monitor/settings.toml
 NoNewPrivileges=yes
 
 [Install]
