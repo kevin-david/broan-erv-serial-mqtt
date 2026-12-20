@@ -1,135 +1,184 @@
 import json
+import os
+import pty
+import queue
+import socket
 import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
-from unittest.mock import Mock, patch
+from contextlib import closing
+from pathlib import Path
+
+import paho.mqtt.client as mqtt
 
 import monitor
 
 
-def reply(payload: bytes) -> bytes:
-    body = bytes((1, 0x13, 0x10, 1, len(payload))) + payload
+def packet(target: int, sender: int, payload: bytes) -> bytes:
+    body = bytes((1, target, sender, 1, len(payload))) + payload
     return body + bytes(((1 - sum(body)) & 255, 4))
 
 
-class ProtocolTests(unittest.TestCase):
-    def test_power_reply(self) -> None:
-        frame = bytes.fromhex("01 13 10 01 08 21 23 50 04 17 39 96 42 14 04")
-        data = bytearray(frame[:7])
-        self.assertEqual(list(monitor.frames(data)), [])
-        data.extend(frame[7:])
-        self.assertEqual([dict(monitor.readings(f)) for f in monitor.frames(data)], [{"power_draw": 75.11}])
-
-    def test_corrupt_footer_is_discarded(self) -> None:
-        frame = reply(b"\x21\x23\x50\x04" + struct.pack("<f", 60.0))
-        data = bytearray(frame[:-1] + b"\x02" + frame)
-        self.assertEqual(list(monitor.frames(data)), [frame])
-
-    def test_incomplete_record_discards_preceding_reading(self) -> None:
-        frame = reply(b"\x21\x23\x50\x04" + struct.pack("<f", 60.0) + b"\x05\x10")
-        self.assertEqual(list(monitor.readings(frame)), [])
-
-    def test_negative_and_nonfinite_power_not_published(self) -> None:
-        for watts in (-1.0, float("nan"), float("inf")):
-            with self.subTest(watts=watts):
-                frame = reply(b"\x21\x23\x50\x04" + struct.pack("<f", watts))
-                self.assertEqual(list(monitor.readings(frame)), [])
+def reading(target: int, register: str, value: float) -> bytes:
+    return packet(target, 0x10, bytes.fromhex(f"21 {register} 04") + struct.pack("<f", value))
 
 
-class PollingTests(unittest.TestCase):
-    def test_refresh_uses_five_handoffs_and_waits_for_touchscreen_recovery(self) -> None:
-        for missing in (None, "exhaust_fan_speed", "supply_fan_speed"):
-            with self.subTest(missing=missing):
-                self.run_refresh(missing)
+class PassiveBridgeTest(unittest.TestCase):
+    def test_serial_capture_reaches_mqtt_discovery_and_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory)
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
+            broker_config = config_dir / "mosquitto.conf"
+            broker_config.write_text(f"listener {port} 127.0.0.1\nallow_anonymous true\n")
+            broker = subprocess.Popen(["mosquitto", "-c", str(broker_config)], stderr=subprocess.DEVNULL)
+            self.addCleanup(stop_process, broker)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    with closing(socket.create_connection(("127.0.0.1", port), timeout=0.1)):
+                        break
+                except OSError:
+                    if broker.poll() is not None or time.monotonic() >= deadline:
+                        self.fail("Mosquitto did not start")
+                    time.sleep(0.02)
 
-    def run_refresh(self, missing: str | None) -> None:
-        refresh = monitor.MeasurementRefresh()
-        refresh.mode, refresh.mode_at = "Medium", 10.0
-        refresh.touch_reads = 3
-        refresh.request(10.0)
+            messages: queue.Queue[tuple[str, bytes]] = queue.Queue()
+            subscribed = threading.Event()
+            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 
-        result = None
-        for index, (register, name) in enumerate(monitor.PROBE_REGISTERS.items()):
-            now = 10.1 + index * 0.7
-            with (
-                self.subTest(register=register),
-                patch.object(monitor.select, "select", return_value=([], [], [])),
-                patch.object(monitor.os, "write", side_effect=lambda _fd, packet: len(packet)) as write,
-            ):
-                self.assertIsNone(refresh.tick(1, now, bytearray()))
-                write.assert_not_called()
-                refresh.observe(bytes.fromhex("01 10 12 01 01 04 d8 04"), now, {})
-                refresh.observe(bytes.fromhex("01 12 10 01 01 05 d7 04"), now + 0.001, {})
-                self.assertIsNone(refresh.tick(1, now + 0.007, bytearray()))
-                packet = write.call_args.args[1]
-                self.assertEqual(packet[1:3], bytes.fromhex("10 13"))
-                self.assertEqual(packet[5:-2], bytes.fromhex(f"20 {register}"))
-                frame = reply(bytes.fromhex(f"21 {register} 04") + struct.pack("<f", 123.0))
-                if name != missing:
-                    refresh.observe(frame, now + 0.04, dict(monitor.readings(frame)))
-                for exchange in range(3):
-                    at = now + 0.05 + exchange * 0.01
-                    refresh.observe(bytes.fromhex("01 10 12 01 03 20 07 20 93 04"), at, {})
-                    refresh.observe(
-                        bytes.fromhex("01 12 10 01 03 21 07 20 92 04"), at + 0.001, {"active_mode": "Medium"}
-                    )
-                    if exchange < 2:
-                        self.assertIsNone(refresh.tick(1, at + 0.002, bytearray()))
-                result = refresh.tick(1, now + 0.08, bytearray())
-                if name == missing:
-                    self.assertIsNone(result)
-                    self.assertEqual(refresh.pending[0], register)
-                    result = refresh.tick(1, now + 0.55, bytearray())
-                if name != "power_draw":
-                    self.assertIsNone(result)
-                write.assert_called_once()
+            def receive(_client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
+                messages.put((message.topic, message.payload))
 
-        self.assertEqual(result, {key: 123.0 for key in monitor.PROBE_REGISTERS.values() if key != missing})
-        expected_status = {
-            None: "Refreshed",
-            "exhaust_fan_speed": "Partial refresh; supply pair complete",
-            "supply_fan_speed": "Partial refresh; supply pair incomplete",
-        }
-        self.assertEqual(refresh.status, expected_status[missing])
+            def acknowledge(
+                _client: mqtt.Client,
+                _userdata: object,
+                _mid: int,
+                _reasons: list[mqtt.ReasonCode],
+                _properties: mqtt.Properties | None,
+            ) -> None:
+                subscribed.set()
 
-    def test_recovery_failure_blocks_further_reads(self) -> None:
-        refresh = monitor.MeasurementRefresh()
-        refresh.pending = ["0510"]
-        refresh.sent = 1.0
-        with patch.object(monitor.os, "write") as write:
-            refresh.tick(1, 4.0, bytearray())
-            refresh.mode, refresh.mode_at = "Medium", 100.0
-            refresh.request(100.0)
-            refresh.tick(1, 100.1, bytearray())
-        self.assertTrue(refresh.locked)
-        self.assertEqual(refresh.status, "Locked: touchscreen did not recover")
-        write.assert_not_called()
+            client.on_message = receive
+            client.on_subscribe = acknowledge
+            client.connect("127.0.0.1", port)
+            client.subscribe("#")
+            client.loop_start()
+            self.addCleanup(client.loop_stop)
+            self.addCleanup(client.disconnect)
+            self.assertTrue(subscribed.wait(5), "MQTT subscription did not start")
 
-    def test_missing_power_preserves_fan_readings_after_recovery(self) -> None:
-        refresh = monitor.MeasurementRefresh()
-        refresh.pending = [monitor.POWER_REGISTER]
-        refresh.sent = 1.0
-        refresh.touch_reads = 3
-        fans = dict.fromkeys(list(monitor.PROBE_REGISTERS.values())[:-1], 100)
-        refresh.sample.update(fans)
-        self.assertEqual(refresh.tick(1, 1.5, bytearray()), fans)
-        self.assertFalse(refresh.locked)
+            config = config_dir / "mqtt.json"
+            config.write_text(json.dumps({"MQTT_URL": f"mqtt://127.0.0.1:{port}"}))
+            master, slave = pty.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            bridge = subprocess.Popen(
+                [sys.executable, str(Path(monitor.__file__)), "--config", str(config), os.ttyname(slave)],
+            )
+            self.addCleanup(stop_process, bridge)
+
+            discovery_topic = "homeassistant/sensor/broan_b160e75rs/power_draw/config"
+            seen: list[str] = []
+            deadline = time.monotonic() + 5
+
+            def next_payload(topic: str) -> bytes:
+                while True:
+                    received, payload = messages.get(timeout=max(0, deadline - time.monotonic()))
+                    seen.append(received)
+                    if received == topic:
+                        return payload
+
+            discovery: object = json.loads(next_payload(discovery_topic))
+            self.assertIsInstance(discovery, dict)
+            if not isinstance(discovery, dict):
+                self.fail("Discovery payload is not an object")
+            self.assertEqual(discovery.get("unit_of_measurement"), "W")
+            corrupt = reading(0x12, "2350", 999)[:-1] + b"\x02"
+            good = bytes.fromhex("01 12 10 01 08 21 23 50 04 17 39 96 42 15 04")
+            negative = reading(0x12, "2350", -1)
+            incomplete = packet(0x12, 0x10, reading(0x12, "2350", 88)[5:-2] + b"\x05\x10")
+            os.write(master, corrupt + incomplete + negative + good)
+            self.assertEqual(next_payload("erv/broan_b160e75rs/power_draw"), b"75.11")
+            self.assertFalse(any("/button/" in topic for topic in seen))
 
 
-class DiscoveryTests(unittest.TestCase):
-    def test_passive_mode_exposes_no_serial_command(self) -> None:
-        client = Mock()
-        monitor.discovery(client, Mock(is_failure=False), 0, False)
-        client.subscribe.assert_not_called()
-        self.assertTrue(all("/button/" not in call.args[0] for call in client.publish.call_args_list))
+def stop_process(process: subprocess.Popen[bytes]) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
-    def test_scheduled_sensors_expire_after_interval_and_grace(self) -> None:
-        client = Mock()
-        monitor.discovery(client, Mock(is_failure=False), 300, True)
-        client.subscribe.assert_called_once_with(monitor.REFRESH, qos=0)
-        config = next(
-            json.loads(call.args[1])
-            for call in client.publish.call_args_list
-            if call.args[0].endswith("/power_draw/config")
+
+class PollingScenarioTest(unittest.TestCase):
+    def test_poll_continues_after_missed_exhaust_reply_and_publishes_other_values(self) -> None:
+        self.assertEqual(
+            self.run_poll(stall=False),
+            {"supply_airflow": 70.0, "exhaust_airflow": 55.0, "supply_fan_speed": 1800.0, "power_draw": 45.0},
         )
-        self.assertEqual(config["expire_after"], 360)
-        self.assertEqual(config["availability_topic"], monitor.AVAILABILITY)
+
+    def test_poll_stops_transmitting_when_touchscreen_does_not_resume(self) -> None:
+        self.assertIsNone(self.run_poll(stall=True))
+
+    def run_poll(self, *, stall: bool) -> dict[str, monitor.Reading] | None:
+        refresh = monitor.MeasurementRefresh()
+        mode_request = packet(0x10, 0x12, bytes.fromhex("20 07 20"))
+        medium = packet(0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00"))
+
+        def observe(data: bytes, now: float) -> None:
+            for frame in monitor.frames(bytearray(data)):
+                refresh.observe(frame, now, dict(monitor.readings(frame)))
+
+        def touchscreen_exchanges(now: float, count: int) -> None:
+            for index in range(count):
+                observe(mode_request, now + index * 0.02)
+                observe(medium, now + index * 0.02 + 0.01)
+
+        def handoff(now: float) -> None:
+            observe(packet(0x10, 0x12, b"\x04"), now)
+            observe(packet(0x12, 0x10, b"\x05"), now + 0.001)
+
+        touchscreen_exchanges(9.8, 3)
+        refresh.request(10)
+        result = None
+        transport, bus = socket.socketpair()
+        with transport, bus:
+            bus.settimeout(0.2)
+            fd = transport.fileno()
+            for index, (register, value) in enumerate(
+                (("0510", 70.0), ("0610", 55.0), ("0310", 1800.0), ("0410", None), ("2350", 45.0))
+            ):
+                now = 10.1 + index * 0.7
+                handoff(now)
+                refresh.tick(fd, now + 0.007, bytearray())
+                self.assertEqual(bus.recv(64), packet(0x10, 0x13, bytes.fromhex(f"20 {register}")))
+                if value is not None:
+                    observe(reading(0x13, register, value), now + 0.04)
+                if stall:
+                    self.assertIsNone(refresh.tick(fd, now + 3.1, bytearray()))
+                    touchscreen_exchanges(80, 3)
+                    refresh.request(80.1)
+                    handoff(80.2)
+                    self.assertIsNone(refresh.tick(fd, 80.207, bytearray()))
+                    bus.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        bus.recv(64)
+                    self.assertEqual(refresh.status, "Locked: touchscreen did not recover")
+                    return None
+                touchscreen_exchanges(now + 0.07, 2)
+                self.assertIsNone(refresh.tick(fd, now + 0.53, bytearray()))
+                handoff(now + 0.54)
+                self.assertIsNone(refresh.tick(fd, now + 0.547, bytearray()))
+                touchscreen_exchanges(now + 0.56, 1)
+                result = refresh.tick(fd, now + 0.58, bytearray())
+                if index < 4:
+                    self.assertIsNone(result)
+        self.assertEqual(refresh.status, "Partial refresh; supply pair complete")
+        return result

@@ -6,7 +6,7 @@ permissions:
   contents: read
 
 jobs:
-  unit-tests:
+  checks:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -21,4 +21,6 @@ jobs:
       - run: uv run --locked --python "${{ matrix.python }}" ruff format --check
       - run: uv run --locked --python "${{ matrix.python }}" ruff check
       - run: uv run --locked --python "${{ matrix.python }}" ty check --error-on-warning
+      - name: Install MQTT broker for integration tests
+        run: sudo apt-get update && sudo apt-get install -y mosquitto
       - run: uv run --locked --python "${{ matrix.python }}" python -m unittest -v

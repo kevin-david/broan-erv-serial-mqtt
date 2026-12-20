@@ -43,6 +43,8 @@ During testing, multi-register replies were sometimes corrupted when the touchsc
 
 ## Development
 
+The tests require the `mosquitto` executable. The integration test starts its own broker on loopback and uses a Linux pseudoterminal in place of the USB adapter.
+
 ```sh
 uv run --locked ruff format --check
 uv run --locked ruff check
