@@ -3,7 +3,10 @@ name = "erv-monitor"
 version = "0.1.0"
 description = "Broan ERV serial-to-MQTT monitor"
 requires-python = ">=3.13"
-dependencies = ["paho-mqtt==2.1.0"]
+dependencies = [
+    "msgspec>=0.23.0",
+    "paho-mqtt==2.1.0",
+]
 
 [dependency-groups]
 dev = ["ruff", "ty"]

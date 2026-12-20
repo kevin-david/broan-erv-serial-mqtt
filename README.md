@@ -21,7 +21,7 @@ ls /dev/serial/by-id/
 uv run --locked python monitor.py --config mqtt.json /dev/ttyUSB0
 ```
 
-Replace `/dev/ttyUSB0` with the adapter's persistent path when one is available. Enable MQTT in Home Assistant and look for Broan ERV under the MQTT integration. Use one bridge per broker. The current client ID and discovery topics are shared.
+Replace `/dev/ttyUSB0` with the adapter's persistent path when one is available. Enable MQTT in Home Assistant and look for Broan ERV under the MQTT integration. For multiple bridges on one broker, give each serial bus its own device ID in the MQTT config. Set the optional `device` object fields `id`, `name`, `manufacturer` and `model` as needed. The ID determines the MQTT topics, client ID and Home Assistant entity unique IDs. By default it is `broan_` followed by the lowercase model, so matching models on one broker need explicit IDs. Changing the ID creates new Home Assistant entities.
 
 With the touchscreen on its home screen, the bridge can see mode, intake temperature, controller temperature and humidity, and some diagnostics. The airflow adjustment screen exposes actual airflow and the last reported airflow targets. Telemetry depends on which registers the ERV and wall control exchange.
 
@@ -35,7 +35,7 @@ Use this only on a setup where the receive-only baseline is working. For the DT-
 uv run --locked python monitor.py --config mqtt.json --enable-probes /dev/ttyUSB0
 ```
 
-This adds a Refresh airflow and RPM button in Home Assistant. Add `--poll-interval 300` to request a sample roughly every five minutes. Each refresh reads supply and exhaust CFM, both fan speeds and ERV-reported watts in separate touchscreen handoff windows. The bridge waits for normal touchscreen exchanges after each read. If one reply is missed and those exchanges resume, the bridge continues and publishes the readings it received. Missing readings expire on their usual timer. Reads share a 60-second cooldown measured from the last transmission.
+This adds a Refresh airflow and RPM button in Home Assistant. Add `--poll-interval 300` to request a sample roughly every five minutes. Each refresh reads supply and exhaust CFM, both fan speeds and ERV-reported watts in separate touchscreen handoff windows. The bridge waits for normal touchscreen exchanges after each read. If one reply is missed and those exchanges resume, the bridge continues and publishes the readings it received. Missing readings expire on their usual timer. Reads share a 60-second cooldown measured from the last transmission. This limits repeated bus traffic from manual presses or scheduled refreshes when the touchscreen and monitor share a bus.
 
 Two of four four-register trials returned valid replies even with the request sent about 3 ms after the handoff ACK. In a five-register trial, bytes matching a touchscreen request appeared inside the reply and the checksum failed. These captures point to bus contention, so the bridge sends one register per request. A recovery lock stops its transmissions for the rest of the process. If a lock occurs, check the touchscreen and stop the monitor before attempting to recover the setup. Restarting the monitor clears its own lock and leaves the touchscreen's state to the hardware.
 

@@ -13,6 +13,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+import msgspec
 import paho.mqtt.client as mqtt
 
 import monitor
@@ -72,7 +73,14 @@ class PassiveBridgeTest(unittest.TestCase):
             self.assertTrue(subscribed.wait(5), "MQTT subscription did not start")
 
             config = config_dir / "mqtt.json"
-            config.write_text(json.dumps({"MQTT_URL": f"mqtt://127.0.0.1:{port}"}))
+            config.write_text(
+                json.dumps(
+                    {
+                        "MQTT_URL": f"mqtt://127.0.0.1:{port}",
+                        "device": {"name": "Attic ERV", "manufacturer": "Broan", "model": "B160E75RS", "id": "attic"},
+                    }
+                )
+            )
             master, slave = pty.openpty()
             self.addCleanup(os.close, master)
             self.addCleanup(os.close, slave)
@@ -81,7 +89,7 @@ class PassiveBridgeTest(unittest.TestCase):
             )
             self.addCleanup(stop_process, bridge)
 
-            discovery_topic = "homeassistant/sensor/broan_b160e75rs/power_draw/config"
+            discovery_topic = "homeassistant/sensor/attic/power_draw/config"
             seen: list[str] = []
             deadline = time.monotonic() + 5
 
@@ -92,17 +100,20 @@ class PassiveBridgeTest(unittest.TestCase):
                     if received == topic:
                         return payload
 
-            discovery: object = json.loads(next_payload(discovery_topic))
-            self.assertIsInstance(discovery, dict)
-            if not isinstance(discovery, dict):
-                self.fail("Discovery payload is not an object")
+            discovery = msgspec.json.decode(next_payload(discovery_topic), type=dict[str, object])
             self.assertEqual(discovery.get("unit_of_measurement"), "W")
+            self.assertEqual(discovery.get("unique_id"), "attic_power_draw")
+            self.assertEqual(discovery.get("availability_topic"), "erv/attic/availability")
+            self.assertEqual(
+                discovery.get("device"),
+                {"identifiers": ["attic"], "name": "Attic ERV", "manufacturer": "Broan", "model": "B160E75RS"},
+            )
             corrupt = reading(0x12, "2350", 999)[:-1] + b"\x02"
             good = bytes.fromhex("01 12 10 01 08 21 23 50 04 17 39 96 42 15 04")
             negative = reading(0x12, "2350", -1)
             incomplete = packet(0x12, 0x10, reading(0x12, "2350", 88)[5:-2] + b"\x05\x10")
             os.write(master, corrupt + incomplete + negative + good)
-            self.assertEqual(next_payload("erv/broan_b160e75rs/power_draw"), b"75.11")
+            self.assertEqual(next_payload("erv/attic/power_draw"), b"75.11")
             self.assertFalse(any("/button/" in topic for topic in seen))
 
 
@@ -131,8 +142,8 @@ class PollingScenarioTest(unittest.TestCase):
         medium = packet(0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00"))
 
         def observe(data: bytes, now: float) -> None:
-            for frame in monitor.frames(bytearray(data)):
-                refresh.observe(frame, now, dict(monitor.readings(frame)))
+            for frame in monitor.extract_frames(bytearray(data)):
+                refresh.observe_frame(frame, now, monitor.decode_readings(frame))
 
         def touchscreen_exchanges(now: float, count: int) -> None:
             for index in range(count):
@@ -144,7 +155,7 @@ class PollingScenarioTest(unittest.TestCase):
             observe(packet(0x12, 0x10, b"\x05"), now + 0.001)
 
         touchscreen_exchanges(9.8, 3)
-        refresh.request(10)
+        refresh.request_refresh(10)
         result = None
         transport, bus = socket.socketpair()
         with transport, bus:
@@ -155,27 +166,27 @@ class PollingScenarioTest(unittest.TestCase):
             ):
                 now = 10.1 + index * 0.7
                 handoff(now)
-                refresh.tick(fd, now + 0.007, bytearray())
+                refresh.advance_refresh(fd, now + 0.007, bytearray())
                 self.assertEqual(bus.recv(64), packet(0x10, 0x13, bytes.fromhex(f"20 {register}")))
                 if value is not None:
                     observe(reading(0x13, register, value), now + 0.04)
                 if stall:
-                    self.assertIsNone(refresh.tick(fd, now + 3.1, bytearray()))
+                    self.assertIsNone(refresh.advance_refresh(fd, now + 3.1, bytearray()))
                     touchscreen_exchanges(80, 3)
-                    refresh.request(80.1)
+                    refresh.request_refresh(80.1)
                     handoff(80.2)
-                    self.assertIsNone(refresh.tick(fd, 80.207, bytearray()))
+                    self.assertIsNone(refresh.advance_refresh(fd, 80.207, bytearray()))
                     bus.setblocking(False)
                     with self.assertRaises(BlockingIOError):
                         bus.recv(64)
                     self.assertEqual(refresh.status, "Locked: touchscreen did not recover")
                     return None
                 touchscreen_exchanges(now + 0.07, 2)
-                self.assertIsNone(refresh.tick(fd, now + 0.53, bytearray()))
+                self.assertIsNone(refresh.advance_refresh(fd, now + 0.53, bytearray()))
                 handoff(now + 0.54)
-                self.assertIsNone(refresh.tick(fd, now + 0.547, bytearray()))
+                self.assertIsNone(refresh.advance_refresh(fd, now + 0.547, bytearray()))
                 touchscreen_exchanges(now + 0.56, 1)
-                result = refresh.tick(fd, now + 0.58, bytearray())
+                result = refresh.advance_refresh(fd, now + 0.58, bytearray())
                 if index < 4:
                     self.assertIsNone(result)
         self.assertEqual(refresh.status, "Partial refresh; supply pair complete")
