@@ -71,6 +71,17 @@ class PassiveBridgeTest(unittest.TestCase):
             self.addCleanup(client.disconnect)
             self.assertTrue(subscribed.wait(5), "MQTT subscription did not start")
 
+            probe_topics = (
+                "homeassistant/button/attic/refresh_airflow/config",
+                "homeassistant/sensor/attic/probe_status/config",
+            )
+            stale_config = b'{"name":"Previous active configuration"}'
+            for topic in probe_topics:
+                published = client.publish(topic, stale_config, qos=1, retain=True)
+                published.wait_for_publish(timeout=5)
+                self.assertTrue(published.is_published())
+                self.assertEqual(messages.get(timeout=5), (topic, stale_config))
+
             master, slave = pty.openpty()
             self.addCleanup(os.close, master)
             self.addCleanup(os.close, slave)
@@ -98,13 +109,11 @@ interval_seconds = 0
             self.addCleanup(stop_process, bridge)
 
             discovery_topic = "homeassistant/sensor/attic/power_draw/config"
-            seen: list[str] = []
             deadline = time.monotonic() + 5
 
             def next_payload(topic: str) -> bytes:
                 while True:
                     received, payload = messages.get(timeout=max(0, deadline - time.monotonic()))
-                    seen.append(received)
                     if received == topic:
                         return payload
 
@@ -116,13 +125,26 @@ interval_seconds = 0
                 discovery.get("device"),
                 {"identifiers": ["attic"], "name": "Attic ERV", "manufacturer": "Broan", "model": "B160E75RS"},
             )
+            for topic in probe_topics:
+                self.assertEqual(next_payload(topic), b"")
+
             corrupt = reading(0x12, "2350", 999)[:-1] + b"\x02"
             good = bytes.fromhex("01 12 10 01 08 21 23 50 04 17 39 96 42 15 04")
             negative = reading(0x12, "2350", -1)
             incomplete = packet(0x12, 0x10, reading(0x12, "2350", 88)[5:-2] + b"\x05\x10")
             os.write(master, corrupt + incomplete + negative + good)
             self.assertEqual(next_payload("erv/attic/power_draw"), b"75.11")
-            self.assertFalse(any("/button/" in topic for topic in seen))
+
+            subscribed.clear()
+            client.subscribe([(topic, 1) for topic in probe_topics])
+            self.assertTrue(subscribed.wait(5), "MQTT resubscription did not complete")
+            barrier_topic = "test/retained_check"
+            client.publish(barrier_topic, b"done", qos=1)
+            while True:
+                topic, _ = messages.get(timeout=max(0, deadline - time.monotonic()))
+                if topic == barrier_topic:
+                    break
+                self.assertNotIn(topic, probe_topics, "Broker replayed stale probe discovery")
 
 
 def stop_process(process: subprocess.Popen[bytes]) -> None:

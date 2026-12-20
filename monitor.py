@@ -278,7 +278,11 @@ def publish_discovery(
         elif register is Register.WARNING:
             config.update(entity_category="diagnostic", icon="mdi:alert-outline")
         client.publish(f"homeassistant/sensor/{device.id}/{key}/config", json.dumps(config), qos=1, retain=True)
+    button_config_topic = f"homeassistant/button/{device.id}/refresh_airflow/config"
+    status_config_topic = f"homeassistant/sensor/{device.id}/probe_status/config"
     if not probes_enabled:
+        client.publish(button_config_topic, b"", qos=1, retain=True)
+        client.publish(status_config_topic, b"", qos=1, retain=True)
         return
     common = {"device": device_info, "availability_topic": device.availability_topic}
     button = {
@@ -297,8 +301,8 @@ def publish_discovery(
         "state_topic": device.status_topic,
         "entity_category": "diagnostic",
     }
-    client.publish(f"homeassistant/button/{device.id}/refresh_airflow/config", json.dumps(button), qos=1, retain=True)
-    client.publish(f"homeassistant/sensor/{device.id}/probe_status/config", json.dumps(status), qos=1, retain=True)
+    client.publish(button_config_topic, json.dumps(button), qos=1, retain=True)
+    client.publish(status_config_topic, json.dumps(status), qos=1, retain=True)
     client.subscribe(device.refresh_topic, qos=0)
 
 
