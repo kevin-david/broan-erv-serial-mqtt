@@ -19,7 +19,8 @@ line-length = 120
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "ASYNC251", "ANN", "PGH003", "RUF100", "TID251"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"typing.cast" = { msg = "Narrow types using runtime checks at input boundaries." }
+"typing.cast" = { msg = "Use typed decoding at external input boundaries." }
+"builtins.isinstance" = { msg = "Use typed decoding or a typed field. Justify any exception at the call site." }
 
 [tool.ty.environment]
 python-version = "3.13"

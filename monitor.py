@@ -91,6 +91,10 @@ class RefreshStatus(StrEnum):
 SOF = 1
 HEADER_MARKER = 1
 FOOTER = 4
+BYTE_MASK = 0xFF
+MIN_SCALAR = -100
+MAX_SCALAR = 1000
+MAX_HUMIDITY_PERCENT = 100
 TARGET_INDEX = 1
 SENDER_INDEX = 2
 MARKER_INDEX = 3
@@ -133,6 +137,7 @@ WARNING_REGISTER = "1a00"
 # collision or repeated manual requests cannot turn into back-to-back probes.
 PROBE_COOLDOWN_SECONDS = 60
 POLL_EXPIRY_GRACE_SECONDS = 60
+RUNNING_MODES = frozenset(("Low", "Medium", "High", "Override"))
 MODE = {0: "Idle", 1: "Low", 2: "High", 3: "Turbo", 4: "Medium", 5: "Override"}
 BASE_MODE = {1: "Standby", 9: "MIN", 10: "MAX", 11: "MED"}
 MODE_OPTIONS = {"base_mode": BASE_MODE, "active_mode": MODE}
@@ -283,7 +288,7 @@ def extract_frames(buffer: bytearray) -> Iterator[bytes]:
         if len(buffer) < end:
             return
         frame = bytes(buffer[:end])
-        if frame[-1] != FOOTER or ((1 - sum(frame[:-2])) & 255) != frame[-2]:
+        if frame[-1] != FOOTER or ((1 - sum(frame[:-TRAILER_SIZE])) & BYTE_MASK) != frame[-TRAILER_SIZE]:
             del buffer[0]
             continue
         del buffer[:end]
@@ -334,9 +339,9 @@ def decode_readings(frame: bytes) -> FrameReadings:
             if register in FAN_SPEED or register == POWER_REGISTER:
                 if not math.isfinite(decoded_float) or decoded_float < 0:
                     continue
-            elif not (-100 < decoded_float < 1000):
+            elif not (MIN_SCALAR < decoded_float < MAX_SCALAR):
                 continue
-            if register == TOUCHSCREEN_HUMIDITY and not 0 <= decoded_float <= 100:
+            if register == TOUCHSCREEN_HUMIDITY and not 0 <= decoded_float <= MAX_HUMIDITY_PERCENT:
                 continue
             value = round(decoded_float, 2)
         else:
@@ -396,7 +401,7 @@ class MeasurementRefresh:
             return {key: self.passive[key][1] for key in PROBE_REGISTERS.values()}
         elif now - self.last_sent < PROBE_COOLDOWN_SECONDS:
             self.status = RefreshStatus.COOLDOWN
-        elif now - self.mode_at > MODE_MAX_AGE or self.mode not in ("Low", "Medium", "High", "Override"):
+        elif now - self.mode_at > MODE_MAX_AGE or self.mode not in RUNNING_MODES:
             self.status = "Waiting for a running mode"
         else:
             self.pending = list(PROBE_REGISTERS)
@@ -489,7 +494,7 @@ class MeasurementRefresh:
             return
         payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
         request = bytes((SOF, Address.ERV, Address.PROBE, HEADER_MARKER, len(payload))) + payload
-        packet = request + bytes(((1 - sum(request)) & 255, FOOTER))
+        packet = request + bytes(((1 - sum(request)) & BYTE_MASK, FOOTER))
         self.sent = self.last_sent = now
         self.handoff = None
         self.touch_reads = 0
