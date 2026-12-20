@@ -34,9 +34,7 @@ class PassiveBridgeTest(unittest.TestCase):
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
-            broker_config = config_dir / "mosquitto.conf"
-            broker_config.write_text(f"listener {port} 127.0.0.1\nallow_anonymous true\n")
-            broker = subprocess.Popen(["mosquitto", "-c", str(broker_config)], stderr=subprocess.DEVNULL)
+            broker = subprocess.Popen(["mosquitto", "-p", str(port)])
             self.addCleanup(stop_process, broker)
             deadline = time.monotonic() + 5
             while True:
