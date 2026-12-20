@@ -8,8 +8,6 @@ Read Broan ERV telemetry over a Linux serial adapter and send it to Home Assista
 - Wall controller: [Broan-NuTone VTTOUCHW touchscreen](https://broan-nutone.com/en-us/accessory/vttouchw)
 - USB RS-485 adapter: DTECH DT-5019
 
-The original installation runs with this hardware and the wall controller still connected. The standalone release candidate has been tested with simulated serial traffic and MQTT. Hardware validation of this build is pending.
-
 ## Start listening
 
 Use a receive-only tap on the existing RS-485 wiring. Check the adapter pinout and follow the passive receiver validation before connecting. The serial settings are 38,400 baud, eight data bits, no parity and one stop bit. The account running the bridge needs read access to the serial device. [Broan passive receiver validation](https://github.com/babgvant/broan_erv_uart/blob/main/docs/validation.md#electrical-bench-procedure)
@@ -31,7 +29,7 @@ A [sample systemd unit](broan-erv-monitor.service.example) is included for passi
 
 ## Experimental active reads
 
-Use this only on a setup where the receive-only baseline is working. An active connection requires a supported transmit path. The tested FTDI adapter used a 1 ms receive latency setting during active tests. Check that normal touchscreen operation continues under supervision before leaving polling enabled.
+Use this only on a setup where the receive-only baseline is working. For the DT-5019, stop the monitor and power down the ERV before moving the tap from RXD+ and RXD− (DB9 pins 3 and 4) to the shared RS-485 pair (DB9 pins 1 and 2). Match the polarity in the adapter manual, keep the wall controller connected and preserve the existing bus termination. Power the ERV back on, confirm the touchscreen works and start the monitor with the flag below. [DT-5019 wiring diagrams](https://www.dtechelectronics.com/uploadfile/downloads/DT-5019%20manual.pdf) The tested FTDI adapter used a 1 ms receive latency setting during active tests. Check that normal touchscreen operation continues under supervision before leaving polling enabled.
 
 ```sh
 uv run --locked python monitor.py --config mqtt.json --enable-probes /dev/ttyUSB0
@@ -39,7 +37,7 @@ uv run --locked python monitor.py --config mqtt.json --enable-probes /dev/ttyUSB
 
 This adds a Refresh airflow and RPM button in Home Assistant. Add `--poll-interval 300` to request a sample roughly every five minutes. Each refresh reads supply and exhaust CFM, both fan speeds and ERV-reported watts in separate touchscreen handoff windows. The bridge waits for normal touchscreen exchanges after each read. If one reply is missed and those exchanges resume, the bridge continues and publishes the readings it received. Missing readings expire on their usual timer. Reads share a 60-second cooldown measured from the last transmission.
 
-During testing, multi-register replies were sometimes corrupted when the touchscreen resumed transmitting. The bridge sends one register per request. A recovery lock stops its transmissions for the rest of the process. If a lock occurs, check the touchscreen and stop the monitor before attempting to recover the setup. Restarting the monitor clears its own lock and leaves the touchscreen's state to the hardware.
+Two of four four-register trials returned valid replies even with the request sent about 3 ms after the handoff ACK. In a five-register trial, bytes matching a touchscreen request appeared inside the reply and the checksum failed. These captures point to bus contention, so the bridge sends one register per request. A recovery lock stops its transmissions for the rest of the process. If a lock occurs, check the touchscreen and stop the monitor before attempting to recover the setup. Restarting the monitor clears its own lock and leaves the touchscreen's state to the hardware.
 
 ## Development
 
