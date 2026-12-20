@@ -13,7 +13,10 @@ target-version = "py313"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "B", "UP", "SIM", "ASYNC251"]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "ASYNC251", "ANN", "PGH003", "RUF100", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.cast" = { msg = "Narrow types using runtime checks at input boundaries." }
 
 [tool.ty.environment]
 python-version = "3.13"

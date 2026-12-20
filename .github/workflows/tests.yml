@@ -20,5 +20,5 @@ jobs:
           require-checksums: true
       - run: uv run --locked --python "${{ matrix.python }}" ruff format --check
       - run: uv run --locked --python "${{ matrix.python }}" ruff check
-      - run: uv run --locked --python "${{ matrix.python }}" ty check
+      - run: uv run --locked --python "${{ matrix.python }}" ty check --error-on-warning
       - run: uv run --locked --python "${{ matrix.python }}" python -m unittest -v

@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import paho.mqtt.client as mqtt
 
 type Reading = str | int | float
+type RegisterField = tuple[str, str, str | None, int | None]
 
 DEVICE = "broan_b160e75rs"
 ROOT = f"erv/{DEVICE}"
@@ -41,7 +42,7 @@ DEVICE_INFO = {
 MODE = {0: "Idle", 1: "Low", 2: "High", 3: "Turbo", 4: "Medium", 5: "Override"}
 BASE_MODE = {1: "Standby", 9: "MIN", 10: "MAX", 11: "MED"}
 MODE_OPTIONS = {"base_mode": BASE_MODE, "active_mode": MODE}
-FIELDS = {
+FIELDS: dict[str, RegisterField] = {
     "01e0": ("Intake temperature", "intake_temperature", "°C", 60),
     "0510": ("Supply airflow", "supply_airflow", "CFM", 60),
     "0610": ("Exhaust airflow", "exhaust_airflow", "CFM", 60),
@@ -186,7 +187,7 @@ def readings(frame: bytes) -> Iterator[tuple[str, Reading]]:
     if not (touchscreen_write or erv_reply):
         return
     cursor = 6
-    decoded = []
+    decoded: list[tuple[str, Reading]] = []
     while cursor + 3 <= len(frame) - 2:
         register = frame[cursor : cursor + 2].hex()
         length = frame[cursor + 2]
@@ -209,15 +210,15 @@ def readings(frame: bytes) -> Iterator[tuple[str, Reading]]:
             else:
                 value = "OK" if count == 0xFFFFFFFF else f"W{count}"
         elif FIELDS[register][2] is not None and length == 4:
-            value = struct.unpack("<f", raw)[0]
+            (decoded_float,) = struct.unpack("<f", raw)
             if register in FAN_SPEED or register == POWER_REGISTER:
-                if not math.isfinite(value) or value < 0:
+                if not math.isfinite(decoded_float) or decoded_float < 0:
                     continue
-            elif not (-100 < value < 1000):
+            elif not (-100 < decoded_float < 1000):
                 continue
-            if register == "0450" and not 0 <= value <= 100:
+            if register == "0450" and not 0 <= decoded_float <= 100:
                 continue
-            value = round(value, 2)
+            value = round(decoded_float, 2)
         else:
             continue
         decoded.append((FIELDS[register][1], value))
@@ -365,6 +366,13 @@ class MeasurementRefresh:
         self.finish("Locked: serial write failed")
 
 
+class Options(argparse.Namespace):
+    serial_port: str
+    config: Path
+    enable_probes: bool
+    poll_interval: int
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("serial_port", help="Linux serial device path")
@@ -373,28 +381,37 @@ def main() -> None:
     parser.add_argument(
         "--poll-interval", type=int, default=0, metavar="SECONDS", help="schedule serial reads (0 or at least 60)"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=Options())
     poll_interval = args.poll_interval
     if poll_interval != 0 and poll_interval < PROBE_COOLDOWN_SECONDS:
         parser.error("--poll-interval must be 0 or at least 60")
     if poll_interval and not args.enable_probes:
         parser.error("--poll-interval requires --enable-probes")
     try:
-        config = json.loads(args.config.read_text())
-        broker = urlparse(config["MQTT_URL"])
+        payload: object = json.loads(args.config.read_text())
+    except (OSError, ValueError):
+        parser.error("cannot read MQTT settings")
+    if not isinstance(payload, dict):
+        parser.error("MQTT settings must be a JSON object")
+    address: object = payload.get("MQTT_URL")
+    if not isinstance(address, str):
+        parser.error("MQTT_URL must be a string")
+    try:
+        broker = urlparse(address)
+        host = broker.hostname
         port = broker.port or (8883 if broker.scheme == "mqtts" else 1883)
-        username = config.get("MQTT_USERNAME")
-        password = config.get("MQTT_PASSWORD")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        parser.error("cannot read MQTT settings or parse MQTT_URL")
-    if broker.scheme not in ("mqtt", "mqtts") or not broker.hostname:
+    except ValueError:
+        parser.error("cannot parse MQTT_URL")
+    if broker.scheme not in ("mqtt", "mqtts") or host is None:
         parser.error("MQTT_URL must use mqtt:// or mqtts:// and include a host")
+    username: object = payload.get("MQTT_USERNAME")
+    password: object = payload.get("MQTT_PASSWORD")
     if username is not None and not isinstance(username, str):
         parser.error("MQTT_USERNAME must be a string")
-    if password is not None and (not isinstance(password, str) or not username):
+    if password is not None and (not isinstance(password, str) or not bool(username)):
         parser.error("MQTT_PASSWORD requires a username and must be a string")
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="broan-erv-serial-listener")
-    if username:
+    if username is not None and username != "":
         client.username_pw_set(username, password)
     if broker.scheme == "mqtts":
         client.tls_set()
@@ -421,15 +438,15 @@ def main() -> None:
     if args.enable_probes:
         client.on_message = on_message
     client.on_connect = on_connect
-    client.connect_async(broker.hostname, port)
+    client.connect_async(host, port)
     access = os.O_RDWR if args.enable_probes else os.O_RDONLY
     fd = os.open(args.serial_port, access | os.O_NOCTTY | os.O_NONBLOCK)
     fcntl.ioctl(fd, termios.TIOCEXCL)
     tty.setraw(fd)
-    config = termios.tcgetattr(fd)
-    config[2] = (config[2] | termios.CLOCAL) & ~termios.HUPCL
-    config[4] = config[5] = termios.B38400
-    termios.tcsetattr(fd, termios.TCSANOW, config)
+    attributes = termios.tcgetattr(fd)
+    attributes[2] = (attributes[2] | termios.CLOCAL) & ~termios.HUPCL
+    attributes[4] = attributes[5] = termios.B38400
+    termios.tcsetattr(fd, termios.TCSANOW, attributes)
     client.loop_start()
     buffer = bytearray()
     refresh = MeasurementRefresh()

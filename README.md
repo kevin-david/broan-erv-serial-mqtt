@@ -46,7 +46,7 @@ During testing, multi-register replies were sometimes corrupted when the touchsc
 ```sh
 uv run --locked ruff format --check
 uv run --locked ruff check
-uv run --locked ty check
+uv run --locked ty check --error-on-warning
 uv run --locked python -m unittest -v
 ```
 
