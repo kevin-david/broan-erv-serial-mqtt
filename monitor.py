@@ -1,0 +1,726 @@
+"""Publish observed Broan replies to Home Assistant over MQTT."""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import queue
+import re
+import select
+import struct
+import sys
+import termios
+import threading
+import time
+import tomllib
+import tty
+from collections.abc import Iterator
+from contextlib import suppress
+from datetime import UTC, datetime
+from enum import IntEnum, StrEnum
+from pathlib import Path
+from urllib.parse import urlparse
+
+import msgspec
+import paho.mqtt.client as mqtt
+
+type Reading = str | int | float
+
+
+class RegisterField(msgspec.Struct, frozen=True):
+    name: str
+    key: str
+    unit: str | None
+    expiry: int | None
+
+
+class DeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    id: str
+    name: str
+    manufacturer: str
+    model: str
+
+    @property
+    def topic(self) -> str:
+        return f"erv/{self.id}"
+
+    @property
+    def availability_topic(self) -> str:
+        return f"{self.topic}/availability"
+
+    @property
+    def refresh_topic(self) -> str:
+        return f"{self.topic}/refresh_airflow"
+
+    @property
+    def status_topic(self) -> str:
+        return f"{self.topic}/probe_status"
+
+
+class MqttSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    url: str
+    username: str | None = None
+    password: str | None = None
+
+
+class SerialSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    port: str
+
+
+class PollingSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    enabled: bool
+    interval_seconds: int
+
+
+class Settings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    mqtt: MqttSettings
+    device: DeviceSettings
+    serial: SerialSettings
+    polling: PollingSettings
+
+
+class Address(IntEnum):
+    ERV = 0x10
+    TOUCHSCREEN = 0x12
+    PROBE = 0x13
+
+
+class Command(IntEnum):
+    RELEASE = 0x04
+    TAKE = 0x05
+    READ = 0x20
+    REPLY = 0x21
+    WRITE = 0x40
+
+
+class RefreshStatus(StrEnum):
+    READY = "Ready"
+    COOLDOWN = "Probe cooldown"
+    REFRESHED = "Refreshed"
+
+
+class FrameMarker(IntEnum):
+    SYNC = 0x01
+    END = 0x04
+
+
+class FrameIndex(IntEnum):
+    TARGET = 1
+    SENDER = 2
+    MARKER = 3
+    PAYLOAD_LENGTH = 4
+
+
+BYTE_MASK = 0xFF
+MIN_SCALAR = -100
+MAX_SCALAR = 1000
+MAX_HUMIDITY_PERCENT = 100
+HEADER_SIZE = 5
+TRAILER_SIZE = 2
+FRAME_OVERHEAD = HEADER_SIZE + TRAILER_SIZE
+REGISTER_HEADER_SIZE = 3
+SCALAR_SIZE = 4
+SECONDS_PER_DAY = 86400
+NO_WARNING = 0xFFFFFFFF
+RX_BUFFER_SIZE = 4096
+SERIAL_IDLE_TIMEOUT = 30
+SERIAL_WAIT = 0.1
+AVAILABILITY_INTERVAL = 10
+TELEMETRY_INTERVAL = 10
+TARGET_INTERVAL = 60
+HANDOFF_MIN_AGE = 0.005
+HANDOFF_MAX_AGE = 0.008
+MODE_MAX_AGE = 3
+REFRESH_TIMEOUT = 10
+REPLY_TIMEOUT = 0.5
+RECOVERY_TIMEOUT = 3
+RECOVERY_EXCHANGES = 3
+PASSIVE_SAMPLE_MAX_AGE = 2
+
+
+class Register(StrEnum):
+    SUPPLY_AIRFLOW = "0510"
+    EXHAUST_AIRFLOW = "0610"
+    SUPPLY_FAN_SPEED = "0310"
+    EXHAUST_FAN_SPEED = "0410"
+    POWER = "2350"
+    BASE_MODE = "0220"
+    ACTIVE_MODE = "0720"
+    TOUCHSCREEN_HUMIDITY = "0450"
+    FILTER_LIFE = "0830"
+    UPTIME = "1400"
+    WARNING = "1a00"
+    INTAKE_TEMPERATURE = "01e0"
+    MED_SUPPLY_TARGET = "0622"
+    MED_EXHAUST_TARGET = "0822"
+    MIN_SUPPLY_TARGET = "0a50"
+    MIN_EXHAUST_TARGET = "0b50"
+    MAX_SUPPLY_TARGET = "0e50"
+    MAX_EXHAUST_TARGET = "0f50"
+    TOUCHSCREEN_TEMPERATURE = "0550"
+
+
+type Measurements = dict[Register, Reading]
+
+
+FAN_SPEED = (Register.SUPPLY_FAN_SPEED, Register.EXHAUST_FAN_SPEED)
+# Active probes share the wall controller's bus. Space refresh cycles so a
+# collision or repeated manual requests cannot turn into back-to-back probes.
+PROBE_COOLDOWN_SECONDS = 60
+POLL_EXPIRY_GRACE_SECONDS = 60
+RUNNING_MODES = frozenset(("Low", "Medium", "High", "Override"))
+MODE = {0: "Idle", 1: "Low", 2: "High", 3: "Turbo", 4: "Medium", 5: "Override"}
+BASE_MODE = {1: "Standby", 9: "MIN", 10: "MAX", 11: "MED"}
+MODE_OPTIONS = {Register.BASE_MODE: BASE_MODE, Register.ACTIVE_MODE: MODE}
+FIELDS: dict[Register, RegisterField] = {
+    Register.INTAKE_TEMPERATURE: RegisterField("Intake temperature", "intake_temperature", "°C", 60),
+    Register.SUPPLY_AIRFLOW: RegisterField("Supply airflow", "supply_airflow", "CFM", 60),
+    Register.EXHAUST_AIRFLOW: RegisterField("Exhaust airflow", "exhaust_airflow", "CFM", 60),
+    Register.SUPPLY_FAN_SPEED: RegisterField("Supply fan speed", "supply_fan_speed", "rpm", 60),
+    Register.EXHAUST_FAN_SPEED: RegisterField("Exhaust fan speed", "exhaust_fan_speed", "rpm", 60),
+    Register.POWER: RegisterField("Power draw", "power_draw", "W", 60),
+    Register.MED_SUPPLY_TARGET: RegisterField("MED supply target", "med_supply_target", "CFM", None),
+    Register.MED_EXHAUST_TARGET: RegisterField("MED exhaust target", "med_exhaust_target", "CFM", None),
+    Register.MIN_SUPPLY_TARGET: RegisterField("MIN supply target", "min_supply_target", "CFM", None),
+    Register.MIN_EXHAUST_TARGET: RegisterField("MIN exhaust target", "min_exhaust_target", "CFM", None),
+    Register.MAX_SUPPLY_TARGET: RegisterField("MAX supply target", "max_supply_target", "CFM", None),
+    Register.MAX_EXHAUST_TARGET: RegisterField("MAX exhaust target", "max_exhaust_target", "CFM", None),
+    Register.BASE_MODE: RegisterField("Base mode", "base_mode", None, 60),
+    Register.ACTIVE_MODE: RegisterField("Active mode", "active_mode", None, 60),
+    Register.TOUCHSCREEN_HUMIDITY: RegisterField("Touchscreen humidity", "touchscreen_humidity", "%", 90),
+    Register.TOUCHSCREEN_TEMPERATURE: RegisterField("Touchscreen temperature", "touchscreen_temperature", "°C", 90),
+    Register.FILTER_LIFE: RegisterField("Filter reminder countdown", "filter_countdown", "d", 90),
+    Register.UPTIME: RegisterField("Uptime", "uptime", "s", 90),
+    Register.WARNING: RegisterField("Warning code", "warning_code", None, 60),
+}
+PROBE_ORDER = (Register.SUPPLY_AIRFLOW, Register.EXHAUST_AIRFLOW, *FAN_SPEED, Register.POWER)
+TOUCHSCREEN_READINGS = {Register.TOUCHSCREEN_HUMIDITY, Register.TOUCHSCREEN_TEMPERATURE}
+
+
+def publish_target(
+    client: mqtt.Client, device: DeviceSettings, key: str, value: Reading, timestamp: str
+) -> mqtt.MQTTMessageInfo:
+    payload = json.dumps(
+        {
+            "value": value,
+            "last_reported_at": timestamp,
+            "timestamp_source": "Serial observation",
+        }
+    )
+    return client.publish(f"{device.topic}/last_reported/{key}", payload, qos=1, retain=True)
+
+
+def publish_discovery(
+    client: mqtt.Client, device: DeviceSettings, reason: mqtt.ReasonCode, poll_interval: int, probes_enabled: bool
+) -> None:
+    if reason.is_failure:
+        print(f"MQTT connection refused: {reason}", file=sys.stderr, flush=True)
+        return
+    client.publish(device.availability_topic, "offline", qos=1, retain=True)
+    device_info = {
+        "identifiers": [device.id],
+        "name": device.name,
+        "manufacturer": device.manufacturer,
+        "model": device.model,
+    }
+    for register, field in FIELDS.items():
+        name, key, unit, expiry = field.name, field.key, field.unit, field.expiry
+        config: dict[str, object] = {
+            "name": name,
+            "unique_id": f"{device.id}_{key}",
+            "device": device_info,
+        }
+        if expiry is None:
+            topic = f"{device.topic}/last_reported/{key}"
+            config.update(
+                state_topic=topic,
+                value_template="{{ value_json.value }}",
+                json_attributes_topic=topic,
+                json_attributes_template=(
+                    "{{ {'last_reported_at': value_json.last_reported_at,"
+                    " 'timestamp_source': value_json.timestamp_source} | tojson }}"
+                ),
+            )
+        else:
+            if poll_interval and register in PROBE_ORDER:
+                expiry = poll_interval + POLL_EXPIRY_GRACE_SECONDS
+            config.update(
+                state_topic=f"{device.topic}/{key}", availability_topic=device.availability_topic, expire_after=expiry
+            )
+        if unit is not None:
+            config.update(unit_of_measurement=unit, state_class="measurement")
+        if unit == "°C":
+            config.update(device_class="temperature", suggested_display_precision=1)
+        elif unit == "%":
+            config.update(device_class="humidity", suggested_display_precision=1)
+        elif unit == "rpm":
+            config.update(suggested_display_precision=0, icon="mdi:fan")
+        elif unit == "W":
+            config.update(device_class="power", suggested_display_precision=1)
+        elif unit in ("d", "s"):
+            config.update(device_class="duration", entity_category="diagnostic", suggested_display_precision=0)
+        elif unit == "CFM":
+            config.update(
+                device_class="volume_flow_rate",
+                unit_of_measurement="ft³/min",
+                suggested_display_precision=0,
+                icon="mdi:weather-windy",
+            )
+            if expiry is None:
+                config["entity_category"] = "diagnostic"
+        elif register in MODE_OPTIONS:
+            config.update(
+                device_class="enum",
+                options=[*MODE_OPTIONS[register].values(), "Unknown"],
+                icon="mdi:fan",
+            )
+        elif register is Register.WARNING:
+            config.update(entity_category="diagnostic", icon="mdi:alert-outline")
+        client.publish(f"homeassistant/sensor/{device.id}/{key}/config", json.dumps(config), qos=1, retain=True)
+    button_config_topic = f"homeassistant/button/{device.id}/refresh_airflow/config"
+    status_config_topic = f"homeassistant/sensor/{device.id}/probe_status/config"
+    if not probes_enabled:
+        client.publish(button_config_topic, b"", qos=1, retain=True)
+        client.publish(status_config_topic, b"", qos=1, retain=True)
+        return
+    common = {"device": device_info, "availability_topic": device.availability_topic}
+    button = {
+        **common,
+        "name": "Refresh airflow and RPM",
+        "unique_id": f"{device.id}_refresh_airflow",
+        "icon": "mdi:refresh",
+        "command_topic": device.refresh_topic,
+        "retain": False,
+        "qos": 0,
+    }
+    status = {
+        **common,
+        "name": "Serial refresh status",
+        "unique_id": f"{device.id}_probe_status",
+        "state_topic": device.status_topic,
+        "entity_category": "diagnostic",
+    }
+    client.publish(button_config_topic, json.dumps(button), qos=1, retain=True)
+    client.publish(status_config_topic, json.dumps(status), qos=1, retain=True)
+    client.subscribe(device.refresh_topic, qos=0)
+
+
+def extract_frames(buffer: bytearray) -> Iterator[bytes]:
+    while len(buffer) >= FRAME_OVERHEAD:
+        if buffer[0] != FrameMarker.SYNC or buffer[FrameIndex.MARKER] != FrameMarker.SYNC:
+            del buffer[0]
+            continue
+        end = buffer[FrameIndex.PAYLOAD_LENGTH] + FRAME_OVERHEAD
+        if len(buffer) < end:
+            return
+        frame = bytes(buffer[:end])
+        if frame[-1] != FrameMarker.END or ((1 - sum(frame[:-TRAILER_SIZE])) & BYTE_MASK) != frame[-TRAILER_SIZE]:
+            del buffer[0]
+            continue
+        del buffer[:end]
+        yield frame
+
+
+class FrameReadings(msgspec.Struct):
+    values: Measurements = msgspec.field(default_factory=dict)
+    active_mode: str | None = None
+
+
+def decode_readings(frame: bytes) -> FrameReadings:
+    touchscreen_write = (
+        frame[FrameIndex.TARGET] == Address.ERV
+        and frame[FrameIndex.SENDER] == Address.TOUCHSCREEN
+        and frame[HEADER_SIZE] == Command.WRITE
+    )
+    erv_reply = frame[FrameIndex.SENDER] == Address.ERV and frame[HEADER_SIZE] == Command.REPLY
+    if not (touchscreen_write or erv_reply):
+        return FrameReadings()
+    cursor = HEADER_SIZE + 1
+    decoded = FrameReadings()
+    while cursor + REGISTER_HEADER_SIZE <= len(frame) - TRAILER_SIZE:
+        register_code = frame[cursor : cursor + 2].hex()
+        length = frame[cursor + 2]
+        end = cursor + REGISTER_HEADER_SIZE + length
+        if end > len(frame) - TRAILER_SIZE:
+            return FrameReadings()
+        raw = frame[cursor + REGISTER_HEADER_SIZE : end]
+        cursor = end
+        try:
+            register = Register(register_code)
+        except ValueError:
+            continue
+        if (register in TOUCHSCREEN_READINGS) != touchscreen_write:
+            continue
+        if register in (Register.BASE_MODE, Register.ACTIVE_MODE) and length in (1, SCALAR_SIZE):
+            code = int.from_bytes(raw, "little")
+            value = MODE_OPTIONS[register].get(code, "Unknown")
+            if register == Register.ACTIVE_MODE:
+                decoded.active_mode = value
+        elif register in (Register.FILTER_LIFE, Register.UPTIME, Register.WARNING) and length == SCALAR_SIZE:
+            count = int.from_bytes(raw, "little")
+            if register == Register.FILTER_LIFE:
+                value = round(count / SECONDS_PER_DAY, 2)
+            elif register == Register.UPTIME:
+                value = count
+            else:
+                value = "OK" if count == NO_WARNING else f"W{count}"
+        elif FIELDS[register].unit is not None and length == SCALAR_SIZE:
+            (decoded_float,) = struct.unpack("<f", raw)
+            if register in FAN_SPEED or register == Register.POWER:
+                if not math.isfinite(decoded_float) or decoded_float < 0:
+                    continue
+            elif not (MIN_SCALAR < decoded_float < MAX_SCALAR):
+                continue
+            if register == Register.TOUCHSCREEN_HUMIDITY and not 0 <= decoded_float <= MAX_HUMIDITY_PERCENT:
+                continue
+            value = round(decoded_float, 2)
+        else:
+            continue
+        decoded.values[register] = value
+    return decoded if cursor == len(frame) - TRAILER_SIZE else FrameReadings()
+
+
+class MeasurementRefresh:
+    """One request at a time, with a fresh touchscreen handoff for each read."""
+
+    def __init__(self) -> None:
+        self.mode: str | None = None
+        self.mode_at = self.last_sent = float("-inf")
+        self.passive: dict[Register, tuple[float, Reading]] = {}
+        self.pending: list[Register] = []
+        self.deadline = 0
+        self.sent: float | None = None
+        self.sample: Measurements = {}
+        self.mode_changed = False
+        self.touch_reads = 0
+        self.touch_pending = self.yielded = False
+        self.handoff: float | None = None
+        self.locked = False
+        self.status: str | RefreshStatus = RefreshStatus.READY
+
+    def finish_refresh(self, status: str | RefreshStatus) -> None:
+        self.pending.clear()
+        self.sample.clear()
+        self.sent = None
+        self.status = status
+
+    def collect_sample(self) -> Measurements:
+        sample = self.sample.copy()
+        missing = [FIELDS[register].key for register in PROBE_ORDER if register not in sample]
+        if missing:
+            print(f"Refresh missing: {', '.join(sorted(missing))}", flush=True)
+        if not missing:
+            status = RefreshStatus.REFRESHED
+        elif {Register.SUPPLY_AIRFLOW, Register.SUPPLY_FAN_SPEED} <= sample.keys():
+            status = "Partial refresh; supply pair complete"
+        elif sample:
+            status = "Partial refresh; supply pair incomplete"
+        else:
+            status = "No readings; touchscreen recovered"
+        self.finish_refresh(status)
+        return sample
+
+    def request_refresh(self, now: float) -> Measurements | None:
+        if self.locked or self.pending:
+            return
+        if all(
+            register in self.passive and now - self.passive[register][0] < PASSIVE_SAMPLE_MAX_AGE
+            for register in PROBE_ORDER
+        ):
+            self.status = "Fresh touchscreen readings"
+            return {register: self.passive[register][1] for register in PROBE_ORDER}
+        elif now - self.last_sent < PROBE_COOLDOWN_SECONDS:
+            self.status = RefreshStatus.COOLDOWN
+        elif now - self.mode_at > MODE_MAX_AGE or self.mode not in RUNNING_MODES:
+            self.status = "Waiting for a running mode"
+        else:
+            self.pending = list(PROBE_ORDER)
+            self.mode_changed = False
+            self.deadline = now + REFRESH_TIMEOUT
+            self.status = "Queued"
+
+    def observe_frame(self, frame: bytes, now: float, decoded: FrameReadings) -> None:
+        target, sender = frame[FrameIndex.TARGET : FrameIndex.SENDER + 1]
+        payload = frame[HEADER_SIZE:-TRAILER_SIZE]
+        was_yielded = self.yielded
+        self.yielded = sender == Address.TOUCHSCREEN and target == Address.ERV and payload == bytes((Command.RELEASE,))
+        self.handoff = None
+        if (sender == Address.PROBE or target == Address.PROBE) and (
+            self.sent is None or sender != Address.ERV or target != Address.PROBE
+        ):
+            self.locked = True
+            self.finish_refresh("Locked: probe address in use")
+        if sender == Address.TOUCHSCREEN and target == Address.ERV and payload[:1] == bytes((Command.READ,)):
+            self.touch_pending = True
+        if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
+            if self.touch_pending:
+                self.touch_reads += 1
+            self.touch_pending = False
+            mode = decoded.active_mode
+            if mode is not None:
+                if self.mode != mode:
+                    self.passive.clear()
+                    if self.pending and self.sent is None:
+                        self.finish_refresh("Mode changed; refresh canceled")
+                    elif self.sent is not None:
+                        self.mode_changed = True
+                self.mode, self.mode_at = mode, now
+            for register, value in decoded.values.items():
+                if register in PROBE_ORDER:
+                    self.passive[register] = (now, value)
+        if (
+            self.sent is not None
+            and sender == Address.ERV
+            and target == Address.PROBE
+            and now - self.sent <= REPLY_TIMEOUT
+        ):
+            register = self.pending[0]
+            if register in decoded.values:
+                self.sample[register] = decoded.values[register]
+        if (
+            was_yielded
+            and sender == Address.ERV
+            and target == Address.TOUCHSCREEN
+            and payload == bytes((Command.TAKE,))
+            and not self.touch_pending
+        ):
+            self.handoff = now
+
+    def advance_refresh(self, fd: int, now: float, buffer: bytearray) -> Measurements | None:
+        if not self.pending:
+            if self.status is RefreshStatus.COOLDOWN and now - self.last_sent >= PROBE_COOLDOWN_SECONDS:
+                self.status = RefreshStatus.READY
+            return
+        if self.sent is not None:
+            register = self.pending[0]
+            if (register in self.sample or now - self.sent >= REPLY_TIMEOUT) and self.touch_reads >= RECOVERY_EXCHANGES:
+                if self.mode_changed:
+                    self.finish_refresh("Mode changed; refresh canceled")
+                    return
+                self.pending.pop(0)
+                self.sent = None
+                if self.pending:
+                    self.status = "Waiting for handoff"
+                else:
+                    return self.collect_sample()
+            elif now - self.sent >= RECOVERY_TIMEOUT:
+                self.locked = True
+                self.finish_refresh("Locked: touchscreen did not recover")
+            return
+        if now >= self.deadline:
+            if self.sample:
+                return self.collect_sample()
+            self.finish_refresh("No eligible handoff")
+            return
+        if (
+            self.handoff is None
+            or not HANDOFF_MIN_AGE <= now - self.handoff <= HANDOFF_MAX_AGE
+            or now - self.mode_at > MODE_MAX_AGE
+            or self.touch_reads < RECOVERY_EXCHANGES
+            or self.touch_pending
+            or buffer
+            or select.select([fd], [], [], 0)[0]
+        ):
+            return
+        payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
+        request = bytes((FrameMarker.SYNC, Address.ERV, Address.PROBE, FrameMarker.SYNC, len(payload))) + payload
+        packet = request + bytes(((1 - sum(request)) & BYTE_MASK, FrameMarker.END))
+        self.sent = self.last_sent = now
+        self.handoff = None
+        self.touch_reads = 0
+        self.status = f"Reading {FIELDS[self.pending[0]].key.replace('_', ' ')}"
+        try:
+            if os.write(fd, packet) == len(packet):
+                return
+        except OSError:
+            pass
+        self.locked = True
+        self.finish_refresh("Locked: serial write failed")
+
+
+class Options(argparse.Namespace):
+    config: Path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True, help="Bridge settings TOML file")
+    args = parser.parse_args(namespace=Options())
+    try:
+        with args.config.open("rb") as file:
+            settings = msgspec.convert(tomllib.load(file), type=Settings)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, msgspec.ValidationError) as error:
+        parser.error(f"cannot load settings from {args.config}: {error}")
+    poll_interval = settings.polling.interval_seconds
+    probes_enabled = settings.polling.enabled
+    if poll_interval != 0 and poll_interval < PROBE_COOLDOWN_SECONDS:
+        parser.error("polling.interval_seconds must be 0 or at least 60")
+    if poll_interval and not probes_enabled:
+        parser.error("polling.interval_seconds requires polling.enabled")
+    try:
+        broker = urlparse(settings.mqtt.url)
+        host = broker.hostname
+        port = broker.port or (8883 if broker.scheme == "mqtts" else 1883)
+    except ValueError:
+        parser.error("cannot parse mqtt.url")
+    if broker.scheme not in ("mqtt", "mqtts") or host is None:
+        parser.error("mqtt.url must use mqtt:// or mqtts:// and include a host")
+    username, password = settings.mqtt.username, settings.mqtt.password
+    if password is not None and not bool(username):
+        parser.error("mqtt.password requires mqtt.username")
+    device = settings.device
+    if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", device.id) is None:
+        parser.error("device id must contain lowercase letters, digits, underscores or hyphens")
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"{device.id}-serial-listener")
+    if username is not None and username != "":
+        client.username_pw_set(username, password)
+    if broker.scheme == "mqtts":
+        client.tls_set()
+    client.will_set(device.availability_topic, "offline", qos=1, retain=True)
+    requests: queue.Queue[bool] = queue.Queue(maxsize=1)
+    connected = threading.Event()
+
+    def on_connect(
+        client: mqtt.Client,
+        _userdata: object,
+        _flags: mqtt.ConnectFlags,
+        reason: mqtt.ReasonCode,
+        _properties: mqtt.Properties | None,
+    ) -> None:
+        publish_discovery(client, device, reason, poll_interval, probes_enabled)
+        if not reason.is_failure:
+            connected.set()
+
+    def on_message(_client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
+        if message.topic == device.refresh_topic and message.payload == b"PRESS" and not message.retain:
+            with suppress(queue.Full):
+                requests.put_nowait(True)
+
+    if probes_enabled:
+        client.on_message = on_message
+    client.on_connect = on_connect
+    client.connect_async(host, port)
+    access = os.O_RDWR if probes_enabled else os.O_RDONLY
+    fd = os.open(settings.serial.port, access | os.O_NOCTTY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, termios.TIOCEXCL)
+    tty.setraw(fd)
+    attributes = termios.tcgetattr(fd)
+    attributes[2] = (attributes[2] | termios.CLOCAL) & ~termios.HUPCL
+    attributes[4] = attributes[5] = termios.B38400
+    termios.tcsetattr(fd, termios.TCSANOW, attributes)
+    client.loop_start()
+    run_bridge(client, fd, device, probes_enabled, poll_interval, requests, connected)
+
+
+class PublishedReading(msgspec.Struct, frozen=True):
+    time: float
+    value: Reading
+
+
+def run_bridge(
+    client: mqtt.Client,
+    fd: int,
+    device: DeviceSettings,
+    probes_enabled: bool,
+    poll_interval: int,
+    requests: queue.Queue[bool],
+    connected: threading.Event,
+) -> None:
+    buffer = bytearray()
+    refresh = MeasurementRefresh()
+    last_serial = time.monotonic()
+    next_poll = last_serial + PROBE_COOLDOWN_SECONDS if poll_interval else float("inf")
+    last_publish: dict[Register, PublishedReading] = {}
+    last_online: float | None = None
+    last_status = None
+    while True:
+        now = time.monotonic()
+        if now - last_serial > SERIAL_IDLE_TIMEOUT:
+            if refresh.locked:
+                print("Serial polling locked and bus silent; monitor stopped", file=sys.stderr, flush=True)
+                return
+            raise RuntimeError("No valid Broan traffic in 30 seconds")
+        if connected.is_set():
+            connected.clear()
+            last_publish.clear()
+            last_online = None
+            last_status = None
+        scheduled = now >= max(next_poll, refresh.last_sent + PROBE_COOLDOWN_SECONDS)
+        if scheduled:
+            next_poll = now + poll_interval
+        manual = False
+        try:
+            requests.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            manual = True
+        sample = None
+        if (manual or scheduled) and client.is_connected():
+            sample = refresh.request_refresh(now)
+            if scheduled:
+                print(f"Scheduled airflow and RPM: {refresh.status}", flush=True)
+        sample = refresh.advance_refresh(fd, now, buffer) or sample
+        if sample is not None and client.is_connected():
+            for register, value in sample.items():
+                key = FIELDS[register].key
+                if client.publish(f"{device.topic}/{key}", str(value)).rc == mqtt.MQTT_ERR_SUCCESS:
+                    last_publish[register] = PublishedReading(now, value)
+        if (
+            probes_enabled
+            and client.is_connected()
+            and last_online is not None
+            and last_status != refresh.status
+            and client.publish(device.status_topic, refresh.status).rc == mqtt.MQTT_ERR_SUCCESS
+        ):
+            last_status = refresh.status
+        timeout = SERIAL_WAIT
+        if refresh.pending and refresh.sent is None and refresh.handoff is not None:
+            until_send = refresh.handoff + HANDOFF_MIN_AGE - time.monotonic()
+            timeout = max(0, until_send) if until_send > HANDOFF_MIN_AGE - HANDOFF_MAX_AGE else timeout
+        if not select.select([fd], [], [], timeout)[0]:
+            continue
+        chunk = os.read(fd, RX_BUFFER_SIZE)
+        if not chunk:
+            raise RuntimeError("Serial adapter disconnected")
+        buffer.extend(chunk)
+        for frame in extract_frames(buffer):
+            now = time.monotonic()
+            last_serial = now
+            decoded = decode_readings(frame)
+            if probes_enabled:
+                refresh.observe_frame(frame, now, decoded)
+            if frame[FrameIndex.TARGET] == Address.PROBE:
+                continue
+            if not client.is_connected():
+                last_publish.clear()
+                last_online = None
+                continue
+            if (last_online is None or now - last_online >= AVAILABILITY_INTERVAL) and client.publish(
+                device.availability_topic, "online", qos=1, retain=True
+            ).rc == mqtt.MQTT_ERR_SUCCESS:
+                last_online = now
+            for register, value in decoded.values.items():
+                field = FIELDS[register]
+                key = field.key
+                previous = last_publish.get(register)
+                previous_time = previous.time if previous is not None else 0
+                previous_value = previous.value if previous is not None else None
+                if field.expiry is None:
+                    if value != previous_value or now - previous_time >= TARGET_INTERVAL:
+                        report_time = datetime.now(UTC).isoformat(timespec="seconds")
+                        if publish_target(client, device, key, value, report_time).rc == mqtt.MQTT_ERR_SUCCESS:
+                            last_publish[register] = PublishedReading(now, value)
+                else:
+                    changed_status = (
+                        register in MODE_OPTIONS or register is Register.WARNING
+                    ) and value != previous_value
+                    if (now - previous_time >= TELEMETRY_INTERVAL or changed_status) and client.publish(
+                        f"{device.topic}/{key}", str(value)
+                    ).rc == mqtt.MQTT_ERR_SUCCESS:
+                        last_publish[register] = PublishedReading(now, value)
+
+
+if __name__ == "__main__":
+    main()

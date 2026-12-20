@@ -1,0 +1,28 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+      - run: uv run --locked --python "${{ matrix.python }}" ruff format --check
+      - run: uv run --locked --python "${{ matrix.python }}" ruff check
+      - run: uv run --locked --python "${{ matrix.python }}" ty check --error-on-warning
+      - run: uv run --locked --python "${{ matrix.python }}" python check_types.py
+      - name: Install MQTT broker for integration tests
+        run: sudo apt-get update && sudo apt-get install -y mosquitto
+      - run: uv run --locked --python "${{ matrix.python }}" python -m unittest -v

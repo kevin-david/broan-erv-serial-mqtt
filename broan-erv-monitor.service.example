@@ -1,0 +1,14 @@
+[Unit]
+Description=Broan ERV MQTT Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=erv-monitor
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/broan-erv-monitor
+ExecStart=/opt/broan-erv-monitor/.venv/bin/python /opt/broan-erv-monitor/monitor.py --config /etc/broan-erv-monitor/settings.toml
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
