@@ -56,7 +56,7 @@ The bridge reads all six targets before each change. It rejects a change that wo
 
 The bridge also reads the targets every 10 minutes and logs target changes made on the touchscreen. A touchscreen change cancels a request in progress.
 
-The MED write format comes from a capture of the VTTOUCHW. The MIN and MAX writes use the same format with their own registers, and that format is not confirmed on hardware. We do not know how the ERV stores the targets, so avoid automations that change them often.
+On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. The bridge writes MED again after a MIN or MAX change. MED and MAX writes work on that unit. MIN writes use the same format and are not confirmed on hardware. We do not know how the ERV stores the targets, so avoid automations that change them often.
 
 ## Platform support
 

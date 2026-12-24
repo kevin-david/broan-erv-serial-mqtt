@@ -453,8 +453,12 @@ def plan_target_writes(current: Measurements, changes: Measurements) -> tuple[li
             raise ValueError("keep MIN <= MED <= MAX")
     writes: list[bytes] = []
     expected: Measurements = {}
-    for pair in TARGET_PAIRS:
-        if all(desired[register] == current[register] for register in pair):
+    minimum, medium, maximum = TARGET_PAIRS
+    # The ERV resets MED to 40% of the way from MIN to MAX when MAX is written.
+    # Write MED last, and always write it again after a MIN or MAX change.
+    for pair in (minimum, maximum, medium):
+        unchanged = all(desired[register] == current[register] for register in pair)
+        if unchanged and not (pair == medium and writes):
             continue
         writes.append(
             bytes((Command.WRITE,))

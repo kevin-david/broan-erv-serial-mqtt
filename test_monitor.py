@@ -290,6 +290,10 @@ class TargetWriteTest(unittest.TestCase):
             for offset in (1, 8):
                 (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
                 self.registers[payload[offset : offset + 2].hex()] = value
+            if payload[1:3].hex() == "0e50":
+                # The B160E75RS does this on its own after a MAX write.
+                for low, medium, high in (("0a50", "0622", "0e50"), ("0b50", "0822", "0f50")):
+                    self.registers[medium] = self.registers[low] + 0.4 * (self.registers[high] - self.registers[low])
         if self.acknowledge:
             self.observe(packet(0x13, 0x10, b"\x41" + payload[8:10] + payload[1:3]))
 
@@ -328,10 +332,13 @@ class TargetWriteTest(unittest.TestCase):
         self.assertEqual(result, {monitor.Register.MED_SUPPLY_TARGET: 70.0, monitor.Register.MED_EXHAUST_TARGET: 55.0})
         self.assertEqual(self.refresh.status, "Targets confirmed")
 
-    def test_single_change_keeps_the_other_side(self) -> None:
+    def test_max_change_keeps_the_other_side_and_restores_medium(self) -> None:
+        self.registers.update({"0622": 70, "0822": 55})
         self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
         self.assertEqual((self.registers["0e50"], self.registers["0f50"]), (106, 90))
-        self.assertEqual(len(self.writes), 1)
+        self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))
+        self.assertEqual(self.writes[1:], [MED_WRITE])
+        self.assertEqual(self.refresh.status, "Targets confirmed")
 
     def test_read_only_and_already_set_requests_do_not_write(self) -> None:
         result = self.run_request({})
