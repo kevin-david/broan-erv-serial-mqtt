@@ -270,6 +270,7 @@ class TargetWriteTest(unittest.TestCase):
         self.accept_writes = self.acknowledge = True
         self.unreadable: set[str] = set()
         self.write_makes_unreadable: str | None = None
+        self.ignore_medium_writes = self.silent_after_write = False
         self.stall_before_write = 0.0
         self.touchscreen_write_during: int | None = None
 
@@ -293,7 +294,7 @@ class TargetWriteTest(unittest.TestCase):
         self.writes.append(payload)
         if self.write_makes_unreadable is not None:
             self.unreadable.add(self.write_makes_unreadable)
-        if self.accept_writes:
+        if self.accept_writes and not (self.ignore_medium_writes and payload[1:3].hex() == "0622"):
             for offset in (1, 8):
                 (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
                 self.registers[payload[offset : offset + 2].hex()] = value
@@ -336,6 +337,9 @@ class TargetWriteTest(unittest.TestCase):
                     if requests == self.touchscreen_write_during:
                         self.observe(packet(0x10, 0x12, MED_WRITE))
                     self.answer(request)
+                if self.silent_after_write and self.writes:
+                    self.now += monitor.RECOVERY_TIMEOUT
+                    return self.refresh.advance_refresh(transport.fileno(), self.now, bytearray())
                 self.exchange()
         self.fail("Target request did not finish")
 
@@ -415,9 +419,23 @@ class TargetWriteTest(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_write_is_not_sent_late_in_the_handoff(self) -> None:
-        self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0}, delay=0.007)
-        self.assertEqual(self.refresh.status, "Targets not written; no eligible handoff")
+        result = self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0}, delay=0.007)
+        self.assertEqual(self.refresh.status, "No eligible handoff for a target write")
         self.assertEqual(self.writes, [])
+        assert result is not None
+        self.assertEqual(set(result), set(monitor.TARGETS))
+
+    def test_ignored_medium_restore_is_reported(self) -> None:
+        self.registers.update({"0622": 70, "0822": 55})
+        self.ignore_medium_writes = True
+        self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
+        self.assertEqual(self.refresh.status, "Targets differ from the requested values; MED may be reset")
+
+    def test_lost_touchscreen_after_max_write_reports_medium(self) -> None:
+        self.silent_after_write = True
+        self.assertIsNone(self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0}))
+        self.assertTrue(self.refresh.locked)
+        self.assertEqual(self.refresh.status, "Locked: touchscreen did not recover; MED may be reset")
 
 
 class TargetCommandTest(unittest.TestCase):
@@ -449,6 +467,7 @@ class RecordingClient(mqtt.Client):
         super().__init__(mqtt.CallbackAPIVersion.VERSION2)
         self.online = True
         self.published: list[tuple[str, str]] = []
+        self.on_publish_call: Callable[[], None] = lambda: None
 
     @override
     def is_connected(self) -> bool:
@@ -463,6 +482,7 @@ class RecordingClient(mqtt.Client):
         retain: bool = False,
         properties: mqtt.Properties | None = None,
     ) -> mqtt.MQTTMessageInfo:
+        self.on_publish_call()
         self.published.append((topic, str(payload)))
         return mqtt.MQTTMessageInfo(len(self.published))
 
@@ -490,14 +510,18 @@ class BridgeLoopTest(unittest.TestCase):
         self.next_cycle = self.now
         self.actions: list[tuple[float, Callable[[], None]]] = []
         self.sent: list[tuple[float, bytes]] = []
+        self.handoffs: list[float] = []
+        self.unreadable = ""
 
     def add_cycle(self) -> None:
         exchange = packet(0x10, 0x12, bytes.fromhex("20 07 20")) + packet(
             0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00")
         )
         self.events += [(self.next_cycle, exchange), (self.next_cycle + 0.01, exchange)]
-        handoff = packet(0x10, 0x12, b"\x04") + packet(0x12, 0x10, b"\x05")
+        # Telemetry in the same chunk makes the bridge publish before it uses the handoff.
+        handoff = reading(0x12, "01e0", 10) + packet(0x10, 0x12, b"\x04") + packet(0x12, 0x10, b"\x05")
         self.events.append((self.next_cycle + 0.02, handoff))
+        self.handoffs.append(self.next_cycle + 0.02 - self.start)
         self.next_cycle += self.CYCLE
 
     def fake_select(
@@ -527,6 +551,8 @@ class BridgeLoopTest(unittest.TestCase):
         self.sent.append((self.now - self.start, payload))
         if payload[0] == 0x20:
             register = payload[1:].hex()
+            if register == self.unreadable:
+                return len(data)
             answer = reading(0x13, register, self.registers[register])
         else:
             for offset in (1, 8):
@@ -615,3 +641,38 @@ class BridgeLoopTest(unittest.TestCase):
     def test_targets_are_read_every_ten_minutes(self) -> None:
         self.run_loop(1300)
         self.assertEqual(len(self.times_read(monitor.Register.MAX_EXHAUST_TARGET)), 3)
+
+    def test_slow_publish_does_not_move_the_handoff_window(self) -> None:
+        def slow_publish() -> None:
+            self.now += 0.005
+
+        self.client.on_publish_call = slow_publish
+        self.run_loop(120, poll_interval=60)
+        self.assertGreater(len(self.sent), 5)
+        for when, _ in self.sent:
+            age = when - max(handoff for handoff in self.handoffs if handoff <= when)
+            self.assertLessEqual(age, monitor.HANDOFF_MAX_AGE + 0.0001)
+
+    def test_disconnect_discards_waiting_command_and_keeps_button_press(self) -> None:
+        def go_offline() -> None:
+            self.client.online = False
+
+        def go_online() -> None:
+            self.client.online = True
+            self.connected.set()
+
+        self.actions = [
+            (3.0, lambda: self.commands.update({monitor.Register.MED_EXHAUST_TARGET: 59.0})),
+            (3.2, lambda: self.commands.update({monitor.Register.MAX_EXHAUST_TARGET: 90.0})),
+            (3.2, lambda: self.requests.put(True)),
+            (3.3, go_offline),
+            (20.0, go_online),
+        ]
+        self.run_loop(60)
+        self.assertEqual((self.registers["0822"], self.registers["0f50"]), (59, 106))
+        self.assertEqual(len(self.times_read(monitor.Register.POWER)), 1)
+
+    def test_unreadable_register_does_not_speed_up_target_reads(self) -> None:
+        self.unreadable = "0f50"
+        self.run_loop(620)
+        self.assertEqual(len(self.times_read(monitor.Register.MIN_SUPPLY_TARGET)), 1)

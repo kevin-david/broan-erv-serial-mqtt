@@ -495,6 +495,7 @@ class MeasurementRefresh:
         self.for_targets = False
         self.changes: Measurements = {}
         self.current: Measurements = {}
+        self.medium_at_risk = False
         self.writes: list[bytes] = []
         self.expected: Measurements = {}
         self.sample: Measurements = {}
@@ -506,12 +507,15 @@ class MeasurementRefresh:
         self.status: str | RefreshStatus = RefreshStatus.READY
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
+        if self.medium_at_risk:
+            status = f"{status}; MED may be reset"
         if self.for_targets:
             print(f"Airflow targets: {status}", flush=True)
         self.pending.clear()
         self.writes.clear()
         self.sample.clear()
         self.changes = {}
+        self.medium_at_risk = False
         self.current = {}
         self.expected = {}
         self.for_targets = False
@@ -561,7 +565,8 @@ class MeasurementRefresh:
         if not ready:
             self.finish_refresh("Targets not changed; the ERV is not in a running mode")
             return
-        self.next_target_read = now + TARGET_REREAD_DELAY
+        if now >= self.next_target_read:
+            self.next_target_read = now + TARGET_READ_INTERVAL
         self.start_reads(TARGETS, now)
 
     def start_reads(self, registers: Iterable[Register], now: float) -> None:
@@ -574,18 +579,24 @@ class MeasurementRefresh:
     def complete_targets(self, now: float) -> Measurements | None:
         sample = self.sample.copy()
         if self.expected:
-            if len(self.writes) == 1 and len(self.expected) > len(MED_TARGETS):
-                status = "MED not restored after a MIN or MAX change; no eligible handoff"
-            elif self.writes:
-                status = "Targets not written; no eligible handoff"
+            if self.writes:
+                status = "No eligible handoff for a target write"
             elif sample.keys() != self.expected.keys():
                 status = "Targets written; not confirmed"
             elif sample != self.expected:
                 status = "Targets differ from the requested values"
             else:
                 status = "Targets confirmed"
-            # Keep the first read only for levels that this request did not write.
-            sample |= {register: value for register, value in self.current.items() if register not in self.expected}
+            if all(sample.get(register) == self.expected[register] for register in MED_TARGETS):
+                self.medium_at_risk = False
+            # The first read is still current for levels that this request did not write.
+            write_sent = len(self.writes) * len(MED_TARGETS) < len(self.expected)
+            sample |= {
+                register: value
+                for register, value in self.current.items()
+                if not write_sent or register not in self.expected
+            }
+            self.schedule_target_read(now)
         elif len(sample) != len(TARGETS):
             status = "Targets not changed; current values incomplete" if self.changes else "Targets partly read"
         elif self.limits is None or not self.changes:
@@ -731,6 +742,8 @@ class MeasurementRefresh:
             return
         if self.writes:
             payload = self.writes[0]
+            if len(self.writes) > 1:
+                self.medium_at_risk = True
             # MED must get its own time after a MIN or MAX write resets it.
             self.deadline = now + REFRESH_TIMEOUT
             self.status = "Writing airflow targets"
@@ -885,8 +898,11 @@ def run_bridge(
         scheduled = not refresh.pending and now >= max(next_poll, refresh.last_sent + PROBE_COOLDOWN_SECONDS)
         if scheduled:
             next_poll = now + poll_interval
+        if not client.is_connected():
+            # Do not apply an old command after a reconnect.
+            commands.clear()
         manual = False
-        if not refresh.pending:
+        if not refresh.pending and client.is_connected():
             with suppress(queue.Empty):
                 manual = requests.get_nowait()
         sample = None
@@ -923,9 +939,10 @@ def run_bridge(
         chunk = os.read(fd, RX_BUFFER_SIZE)
         if not chunk:
             raise RuntimeError("Serial adapter disconnected")
+        # Time spent on MQTT below must count against the handoff window.
+        now = time.monotonic()
         buffer.extend(chunk)
         for frame in extract_frames(buffer):
-            now = time.monotonic()
             last_serial = now
             decoded = decode_readings(frame)
             if probes_enabled:
