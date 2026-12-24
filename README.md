@@ -48,6 +48,16 @@ Two of four four-register trials returned valid replies when the request started
 
 If the bridge reports a recovery lock, it stops transmitting until it restarts. Stop the bridge and check the touchscreen before restarting it.
 
+## Experimental airflow targets
+
+Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `min_cfm` and `max_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls for the MIN, MED, and MAX supply and exhaust targets. Remove the table to remove the controls.
+
+The bridge reads all six targets before each change. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, and skips a write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads both values back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
+
+The bridge also reads the targets every 10 minutes and logs target changes made on the touchscreen. A touchscreen change cancels a request in progress.
+
+The MED write format comes from a capture of the VTTOUCHW. The MIN and MAX writes use the same format with their own registers, and that format is not confirmed on hardware. We do not know how the ERV stores the targets, so avoid automations that change them often.
+
 ## Platform support
 
 The serial protocol can run on other platforms. This bridge uses POSIX terminal settings and checks serial readiness through `select()` and I run it on Linux. [pySerial](https://pyserial.readthedocs.io/en/latest/pyserial_api.html) can open ports on Linux, macOS, and Windows. A port of this bridge would also need to handle readiness and exclusive access on the target OS and verify active-read timing on a real bus.

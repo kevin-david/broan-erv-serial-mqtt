@@ -11,6 +11,7 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from typing import override
 
 import msgspec
 import paho.mqtt.client as mqtt
@@ -75,8 +76,9 @@ class PassiveBridgeTest(unittest.TestCase):
                 "homeassistant/button/attic/refresh_airflow/config",
                 "homeassistant/sensor/attic/probe_status/config",
             )
+            number_topic = "homeassistant/number/attic/med_supply_target/config"
             stale_config = b'{"name":"Previous active configuration"}'
-            for topic in probe_topics:
+            for topic in (*probe_topics, number_topic):
                 published = client.publish(topic, stale_config, qos=1, retain=True)
                 published.wait_for_publish(timeout=5)
                 self.assertTrue(published.is_published())
@@ -125,7 +127,7 @@ interval_seconds = 0
                 discovery.get("device"),
                 {"identifiers": ["attic"], "name": "Attic ERV", "manufacturer": "Broan", "model": "B160E75RS"},
             )
-            for topic in probe_topics:
+            for topic in (number_topic, *probe_topics):
                 self.assertEqual(next_payload(topic), b"")
 
             corrupt = reading(0x12, "2350", 999)[:-1] + b"\x02"
@@ -241,3 +243,156 @@ class PollingScenarioTest(unittest.TestCase):
             refresh.status, "Refreshed" if retry_value is not None else "Partial refresh; supply pair complete"
         )
         return result
+
+
+MED_WRITE = bytes.fromhex("40 06 22 04 00 00 8c 42 08 22 04 00 00 5c 42")
+
+
+class TargetWriteTest(unittest.TestCase):
+    """Drive target requests against a simulated ERV that shares the bus with the touchscreen."""
+
+    @override
+    def setUp(self) -> None:
+        self.refresh = monitor.MeasurementRefresh()
+        self.registers: dict[str, float] = {
+            "0a50": 35,
+            "0b50": 35,
+            "0622": 63.4,
+            "0822": 63.4,
+            "0e50": 106,
+            "0f50": 106,
+        }
+        self.writes: list[bytes] = []
+        self.now = 10.0
+        self.accept_writes = self.acknowledge = True
+        self.unreadable: set[str] = set()
+        self.touchscreen_write_during: int | None = None
+
+    def observe(self, data: bytes) -> None:
+        for frame in monitor.extract_frames(bytearray(data)):
+            self.refresh.observe_frame(frame, self.now, monitor.decode_readings(frame))
+
+    def exchange(self) -> None:
+        self.now += 0.02
+        self.observe(packet(0x10, 0x12, bytes.fromhex("20 07 20")))
+        self.observe(packet(0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00")))
+
+    def answer(self, request: bytes) -> None:
+        payload = request[5:-2]
+        self.assertEqual(request, packet(0x10, 0x13, payload))
+        if payload[0] == 0x20:
+            register = payload[1:].hex()
+            if register not in self.unreadable:
+                self.observe(reading(0x13, register, self.registers[register]))
+            return
+        self.writes.append(payload)
+        if self.accept_writes:
+            for offset in (1, 8):
+                (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
+                self.registers[payload[offset : offset + 2].hex()] = value
+        if self.acknowledge:
+            self.observe(packet(0x13, 0x10, b"\x41" + payload[8:10] + payload[1:3]))
+
+    def run_request(self, changes: monitor.Measurements, delay: float = 0.0055) -> monitor.Measurements | None:
+        for _ in range(3):
+            self.exchange()
+        self.refresh.request_targets(self.now, changes)
+        transport, bus = socket.socketpair()
+        with transport, bus:
+            bus.setblocking(False)
+            requests = 0
+            for _ in range(2000):
+                if not self.refresh.pending:
+                    return None
+                self.observe(packet(0x10, 0x12, b"\x04"))
+                self.observe(packet(0x12, 0x10, b"\x05"))
+                self.now += delay
+                result = self.refresh.advance_refresh(transport.fileno(), self.now, bytearray())
+                if result is not None:
+                    return result
+                try:
+                    request = bus.recv(64)
+                except BlockingIOError:
+                    pass
+                else:
+                    requests += 1
+                    if requests == self.touchscreen_write_during:
+                        self.observe(packet(0x10, 0x12, MED_WRITE))
+                    self.answer(request)
+                self.exchange()
+        self.fail("Target request did not finish")
+
+    def test_change_matches_captured_touchscreen_write_and_is_confirmed(self) -> None:
+        result = self.run_request({monitor.Register.MED_SUPPLY_TARGET: 70.0, monitor.Register.MED_EXHAUST_TARGET: 55.0})
+        self.assertEqual(self.writes, [MED_WRITE])
+        self.assertEqual(result, {monitor.Register.MED_SUPPLY_TARGET: 70.0, monitor.Register.MED_EXHAUST_TARGET: 55.0})
+        self.assertEqual(self.refresh.status, "Targets confirmed")
+
+    def test_single_change_keeps_the_other_side(self) -> None:
+        self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
+        self.assertEqual((self.registers["0e50"], self.registers["0f50"]), (106, 90))
+        self.assertEqual(len(self.writes), 1)
+
+    def test_read_only_and_already_set_requests_do_not_write(self) -> None:
+        result = self.run_request({})
+        assert result is not None
+        self.assertEqual(set(result), set(monitor.TARGETS))
+        self.run_request({monitor.Register.MAX_SUPPLY_TARGET: 106.0})
+        self.assertEqual(self.refresh.status, "Targets already set")
+        self.assertEqual(self.writes, [])
+
+    def test_out_of_order_target_is_not_written(self) -> None:
+        self.run_request({monitor.Register.MIN_SUPPLY_TARGET: 80.0})
+        self.assertEqual(self.refresh.status, "Targets not changed; keep MIN <= MED <= MAX")
+        self.assertEqual(self.writes, [])
+
+    def test_incomplete_current_values_prevent_a_write(self) -> None:
+        self.unreadable = {"0f50"}
+        self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0})
+        self.assertEqual(self.refresh.status, "Targets not changed; current values incomplete")
+        self.assertEqual(self.writes, [])
+
+    def test_ignored_write_is_reported_and_not_repeated(self) -> None:
+        self.accept_writes = False
+        result = self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0})
+        assert result is not None
+        self.assertEqual(result[monitor.Register.MED_EXHAUST_TARGET], 63.4)
+        self.assertEqual(self.refresh.status, "Targets differ from the requested values")
+        self.assertEqual(len(self.writes), 1)
+
+    def test_lost_acknowledgement_is_settled_by_the_read_back(self) -> None:
+        self.acknowledge = False
+        self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0})
+        self.assertEqual(self.refresh.status, "Targets confirmed")
+        self.assertEqual(len(self.writes), 1)
+
+    def test_touchscreen_change_cancels_the_request(self) -> None:
+        self.touchscreen_write_during = 3
+        self.assertIsNone(self.run_request({monitor.Register.MED_EXHAUST_TARGET: 60.0}))
+        self.assertEqual(self.refresh.status, "Targets changed on touchscreen; request canceled")
+        self.assertEqual(self.writes, [])
+
+    def test_write_is_not_sent_late_in_the_handoff(self) -> None:
+        self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0}, delay=0.007)
+        self.assertEqual(self.refresh.status, "Targets not fully written; no eligible handoff")
+        self.assertEqual(self.writes, [])
+
+
+class TargetCommandTest(unittest.TestCase):
+    def test_only_known_targets_within_limits_are_accepted(self) -> None:
+        device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
+        limits = monitor.TargetSettings(35, 106)
+        topic = "erv/attic/set_target/"
+        self.assertEqual(
+            monitor.parse_target_command(device, limits, topic + "med_exhaust_target", b"55"),
+            {monitor.Register.MED_EXHAUST_TARGET: 55.0},
+        )
+        for key, payload in (
+            ("med_exhaust_target", b"34"),
+            ("med_exhaust_target", b"107"),
+            ("med_exhaust_target", b"nan"),
+            ("med_exhaust_target", b""),
+            ("power_draw", b"55"),
+        ):
+            with self.subTest(key=key, payload=payload), self.assertRaises(ValueError):
+                monitor.parse_target_command(device, limits, topic + key, payload)

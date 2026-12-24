@@ -15,7 +15,7 @@ import threading
 import time
 import tomllib
 import tty
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
@@ -57,6 +57,10 @@ class DeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     def status_topic(self) -> str:
         return f"{self.topic}/probe_status"
 
+    @property
+    def target_topic(self) -> str:
+        return f"{self.topic}/set_target"
+
 
 class MqttSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     url: str
@@ -73,11 +77,17 @@ class PollingSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     interval_seconds: int
 
 
+class TargetSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    min_cfm: float
+    max_cfm: float
+
+
 class Settings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     mqtt: MqttSettings
     device: DeviceSettings
     serial: SerialSettings
     polling: PollingSettings
+    writable_targets: TargetSettings | None = None
 
 
 class Address(IntEnum):
@@ -92,6 +102,7 @@ class Command(IntEnum):
     READ = 0x20
     REPLY = 0x21
     WRITE = 0x40
+    WRITE_ACK = 0x41
 
 
 class RefreshStatus(StrEnum):
@@ -131,12 +142,15 @@ TELEMETRY_INTERVAL = 10
 TARGET_INTERVAL = 60
 HANDOFF_MIN_AGE = 0.005
 HANDOFF_MAX_AGE = 0.008
+# A target write takes 5.7 ms on the wire. The ERV ends the handoff after 13 to 17 ms.
+WRITE_HANDOFF_MAX_AGE = 0.006
 MODE_MAX_AGE = 3
 REFRESH_TIMEOUT = 10
 REPLY_TIMEOUT = 0.5
 RECOVERY_TIMEOUT = 3
 RECOVERY_EXCHANGES = 3
 PASSIVE_SAMPLE_MAX_AGE = 2
+TARGET_READ_INTERVAL = 600
 
 
 class Register(StrEnum):
@@ -195,6 +209,14 @@ FIELDS: dict[Register, RegisterField] = {
     Register.WARNING: RegisterField("Warning code", "warning_code", None, 60),
 }
 PROBE_ORDER = (Register.SUPPLY_AIRFLOW, Register.EXHAUST_AIRFLOW, *FAN_SPEED, Register.POWER)
+# The touchscreen writes supply and exhaust together, in this order.
+TARGET_PAIRS = (
+    (Register.MIN_SUPPLY_TARGET, Register.MIN_EXHAUST_TARGET),
+    (Register.MED_SUPPLY_TARGET, Register.MED_EXHAUST_TARGET),
+    (Register.MAX_SUPPLY_TARGET, Register.MAX_EXHAUST_TARGET),
+)
+TARGETS = tuple(register for pair in TARGET_PAIRS for register in pair)
+TARGET_BY_KEY = {FIELDS[register].key: register for register in TARGETS}
 TOUCHSCREEN_READINGS = {Register.TOUCHSCREEN_HUMIDITY, Register.TOUCHSCREEN_TEMPERATURE}
 
 
@@ -212,7 +234,12 @@ def publish_target(
 
 
 def publish_discovery(
-    client: mqtt.Client, device: DeviceSettings, reason: mqtt.ReasonCode, poll_interval: int, probes_enabled: bool
+    client: mqtt.Client,
+    device: DeviceSettings,
+    reason: mqtt.ReasonCode,
+    poll_interval: int,
+    probes_enabled: bool,
+    limits: TargetSettings | None,
 ) -> None:
     if reason.is_failure:
         print(f"MQTT connection refused: {reason}", file=sys.stderr, flush=True)
@@ -278,6 +305,32 @@ def publish_discovery(
         elif register is Register.WARNING:
             config.update(entity_category="diagnostic", icon="mdi:alert-outline")
         client.publish(f"homeassistant/sensor/{device.id}/{key}/config", json.dumps(config), qos=1, retain=True)
+    for key, register in TARGET_BY_KEY.items():
+        topic = f"homeassistant/number/{device.id}/{key}/config"
+        if limits is None:
+            client.publish(topic, b"", qos=1, retain=True)
+            continue
+        number = {
+            "name": FIELDS[register].name,
+            "unique_id": f"{device.id}_{key}_control",
+            "device": device_info,
+            "availability_topic": device.availability_topic,
+            "state_topic": f"{device.topic}/last_reported/{key}",
+            "value_template": "{{ value_json.value }}",
+            "command_topic": f"{device.target_topic}/{key}",
+            "retain": False,
+            "qos": 0,
+            "min": limits.min_cfm,
+            "max": limits.max_cfm,
+            "step": 1,
+            "mode": "box",
+            "device_class": "volume_flow_rate",
+            "unit_of_measurement": "ft³/min",
+            "entity_category": "config",
+        }
+        client.publish(topic, json.dumps(number), qos=1, retain=True)
+    if limits is not None:
+        client.subscribe(f"{device.target_topic}/+", qos=0)
     button_config_topic = f"homeassistant/button/{device.id}/refresh_airflow/config"
     status_config_topic = f"homeassistant/sensor/{device.id}/probe_status/config"
     if not probes_enabled:
@@ -381,8 +434,41 @@ def decode_readings(frame: bytes) -> FrameReadings:
     return decoded if cursor == len(frame) - TRAILER_SIZE else FrameReadings()
 
 
+def parse_target_command(device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes) -> Measurements:
+    register = TARGET_BY_KEY.get(topic.removeprefix(f"{device.target_topic}/"))
+    if register is None:
+        raise ValueError(f"unknown target {topic}")
+    cfm = float(payload)
+    if not limits.min_cfm <= cfm <= limits.max_cfm:
+        raise ValueError(f"{cfm} CFM is outside {limits.min_cfm}-{limits.max_cfm}")
+    return {register: round(cfm, 1)}
+
+
+def plan_target_writes(current: Measurements, changes: Measurements) -> tuple[list[bytes], Measurements]:
+    """Return write payloads and the values the ERV must report afterward."""
+    desired = {register: float(value) for register, value in (current | changes).items()}
+    for side in zip(*TARGET_PAIRS, strict=True):
+        low, medium, high = (desired[register] for register in side)
+        if not low <= medium <= high:
+            raise ValueError("keep MIN <= MED <= MAX")
+    writes: list[bytes] = []
+    expected: Measurements = {}
+    for pair in TARGET_PAIRS:
+        if all(desired[register] == current[register] for register in pair):
+            continue
+        writes.append(
+            bytes((Command.WRITE,))
+            + b"".join(
+                bytes.fromhex(register) + bytes((SCALAR_SIZE,)) + struct.pack("<f", desired[register])
+                for register in pair
+            )
+        )
+        expected.update({register: desired[register] for register in pair})
+    return writes, expected
+
+
 class MeasurementRefresh:
-    """One request at a time, with a fresh touchscreen handoff for each read."""
+    """One request at a time, with a fresh touchscreen handoff for each one."""
 
     def __init__(self) -> None:
         self.mode: str | None = None
@@ -392,6 +478,11 @@ class MeasurementRefresh:
         self.retry: Register | None = None
         self.deadline = 0
         self.sent: float | None = None
+        self.answered = False
+        self.for_targets = self.touch_wrote_targets = False
+        self.changes: Measurements = {}
+        self.writes: list[bytes] = []
+        self.expected: Measurements = {}
         self.sample: Measurements = {}
         self.mode_changed = False
         self.touch_reads = 0
@@ -401,8 +492,14 @@ class MeasurementRefresh:
         self.status: str | RefreshStatus = RefreshStatus.READY
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
+        if self.for_targets:
+            print(f"Airflow targets: {status}", flush=True)
         self.pending.clear()
+        self.writes.clear()
         self.sample.clear()
+        self.changes = {}
+        self.expected = {}
+        self.for_targets = self.touch_wrote_targets = False
         self.sent = None
         self.status = status
 
@@ -422,6 +519,52 @@ class MeasurementRefresh:
         self.finish_refresh(status)
         return sample
 
+    def request_targets(self, now: float, changes: Measurements) -> None:
+        """Read all targets, then write the changes that the ERV does not already have."""
+        self.for_targets = True
+        if now - self.mode_at > MODE_MAX_AGE or self.mode not in RUNNING_MODES:
+            self.finish_refresh("Targets not read; waiting for a running mode")
+            return
+        self.changes = changes
+        self.start_reads(TARGETS, now)
+
+    def start_reads(self, registers: Iterable[Register], now: float) -> None:
+        self.pending = list(registers)
+        self.sample.clear()
+        self.retry = None
+        self.mode_changed = False
+        self.deadline = now + REFRESH_TIMEOUT
+        self.status = "Queued"
+
+    def complete_targets(self, now: float) -> Measurements | None:
+        sample = self.sample.copy()
+        if self.expected:
+            if self.writes:
+                status = "Targets not fully written; no eligible handoff"
+            elif sample.keys() != self.expected.keys():
+                status = "Targets written; not confirmed"
+            elif sample != self.expected:
+                status = "Targets differ from the requested values"
+            else:
+                status = "Targets confirmed"
+        elif len(sample) != len(TARGETS):
+            status = "Targets not changed; current values incomplete" if self.changes else "Targets partly read"
+        elif not self.changes:
+            status = "Targets read"
+        else:
+            try:
+                writes, expected = plan_target_writes(sample, self.changes)
+            except ValueError as error:
+                status = f"Targets not changed; {error}"
+            else:
+                if writes:
+                    self.writes, self.expected = writes, expected
+                    self.start_reads(expected, now)
+                    return
+                status = "Targets already set"
+        self.finish_refresh(status)
+        return sample
+
     def request_refresh(self, now: float) -> Measurements | None:
         if self.locked or self.pending:
             return
@@ -436,11 +579,7 @@ class MeasurementRefresh:
         elif now - self.mode_at > MODE_MAX_AGE or self.mode not in RUNNING_MODES:
             self.status = "Waiting for a running mode"
         else:
-            self.pending = list(PROBE_ORDER)
-            self.retry = None
-            self.mode_changed = False
-            self.deadline = now + REFRESH_TIMEOUT
-            self.status = "Queued"
+            self.start_reads(PROBE_ORDER, now)
 
     def observe_frame(self, frame: bytes, now: float, decoded: FrameReadings) -> None:
         target, sender = frame[FrameIndex.TARGET : FrameIndex.SENDER + 1]
@@ -455,6 +594,18 @@ class MeasurementRefresh:
             self.finish_refresh("Locked: probe address in use")
         if sender == Address.TOUCHSCREEN and target == Address.ERV and payload[:1] == bytes((Command.READ,)):
             self.touch_pending = True
+        if (
+            sender == Address.TOUCHSCREEN
+            and target == Address.ERV
+            and payload[:1] == bytes((Command.WRITE,))
+            and payload[1:3].hex() in TARGETS
+        ):
+            print(f"Touchscreen wrote airflow targets: {payload.hex(' ')}", flush=True)
+            # Do not overwrite a choice made on the touchscreen with older values.
+            if self.for_targets and self.sent is None:
+                self.finish_refresh("Targets changed on touchscreen; request canceled")
+            elif self.for_targets:
+                self.touch_wrote_targets = True
         if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
             if self.touch_pending:
                 self.touch_reads += 1
@@ -463,10 +614,12 @@ class MeasurementRefresh:
             if mode is not None:
                 if self.mode != mode:
                     self.passive.clear()
-                    if self.pending and self.sent is None:
-                        self.finish_refresh("Mode changed; refresh canceled")
-                    elif self.sent is not None:
-                        self.mode_changed = True
+                    # Saved targets do not depend on the running mode.
+                    if self.pending and not self.for_targets:
+                        if self.sent is None:
+                            self.finish_refresh("Mode changed; refresh canceled")
+                        else:
+                            self.mode_changed = True
                 self.mode, self.mode_at = mode, now
             for register, value in decoded.values.items():
                 if register in PROBE_ORDER:
@@ -478,8 +631,11 @@ class MeasurementRefresh:
             and now - self.sent <= REPLY_TIMEOUT
         ):
             register = self.pending[0]
-            if register in decoded.values:
+            if self.writes:
+                self.answered = payload[:1] == bytes((Command.WRITE_ACK,))
+            elif register in decoded.values:
                 self.sample[register] = decoded.values[register]
+                self.answered = True
         if (
             was_yielded
             and sender == Address.ERV
@@ -495,34 +651,42 @@ class MeasurementRefresh:
                 self.status = RefreshStatus.READY
             return
         if self.sent is not None:
-            register = self.pending[0]
-            if (register in self.sample or now - self.sent >= REPLY_TIMEOUT) and self.touch_reads >= RECOVERY_EXCHANGES:
+            if (self.answered or now - self.sent >= REPLY_TIMEOUT) and self.touch_reads >= RECOVERY_EXCHANGES:
+                self.sent = None
                 if self.mode_changed:
                     self.finish_refresh("Mode changed; refresh canceled")
                     return
-                self.pending.pop(0)
-                if register not in self.sample and self.retry is None:
-                    self.retry = register
-                    self.pending.append(register)
-                elif register == self.retry and register in self.sample:
-                    print(f"Refresh recovered on retry: {FIELDS[register].key}", flush=True)
-                self.sent = None
+                if self.touch_wrote_targets:
+                    self.finish_refresh("Targets changed on touchscreen; request canceled")
+                    return
+                if self.writes:
+                    # Never resend a write. The reads that follow show whether it worked.
+                    self.writes.pop(0)
+                else:
+                    register = self.pending.pop(0)
+                    if not self.answered and self.retry is None:
+                        self.retry = register
+                        self.pending.append(register)
+                    elif register == self.retry and self.answered:
+                        print(f"Refresh recovered on retry: {FIELDS[register].key}", flush=True)
                 if self.pending:
                     self.status = "Waiting for handoff"
                 else:
-                    return self.collect_sample()
+                    return self.complete_targets(now) if self.for_targets else self.collect_sample()
             elif now - self.sent >= RECOVERY_TIMEOUT:
                 self.locked = True
                 self.finish_refresh("Locked: touchscreen did not recover")
             return
         if now >= self.deadline:
+            if self.for_targets:
+                return self.complete_targets(now)
             if self.sample:
                 return self.collect_sample()
             self.finish_refresh("No eligible handoff")
             return
         if (
             self.handoff is None
-            or not HANDOFF_MIN_AGE <= now - self.handoff <= HANDOFF_MAX_AGE
+            or not HANDOFF_MIN_AGE <= now - self.handoff <= (WRITE_HANDOFF_MAX_AGE if self.writes else HANDOFF_MAX_AGE)
             or now - self.mode_at > MODE_MAX_AGE
             or self.touch_reads < RECOVERY_EXCHANGES
             or self.touch_pending
@@ -530,13 +694,20 @@ class MeasurementRefresh:
             or select.select([fd], [], [], 0)[0]
         ):
             return
-        payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
+        if self.writes:
+            payload = self.writes[0]
+            self.status = "Writing airflow targets"
+        else:
+            payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
+            self.status = f"Reading {FIELDS[self.pending[0]].key.replace('_', ' ')}"
         request = bytes((FrameMarker.SYNC, Address.ERV, Address.PROBE, FrameMarker.SYNC, len(payload))) + payload
         packet = request + bytes(((1 - sum(request)) & BYTE_MASK, FrameMarker.END))
-        self.sent = self.last_sent = now
+        self.sent = now
+        if not self.for_targets:
+            self.last_sent = now
+        self.answered = False
         self.handoff = None
         self.touch_reads = 0
-        self.status = f"Reading {FIELDS[self.pending[0]].key.replace('_', ' ')}"
         try:
             if os.write(fd, packet) == len(packet):
                 return
@@ -565,6 +736,11 @@ def main() -> None:
         parser.error("polling.interval_seconds must be 0 or at least 60")
     if poll_interval and not probes_enabled:
         parser.error("polling.interval_seconds requires polling.enabled")
+    limits = settings.writable_targets
+    if limits is not None and not probes_enabled:
+        parser.error("writable_targets requires polling.enabled")
+    if limits is not None and not 0 < limits.min_cfm < limits.max_cfm:
+        parser.error("writable_targets needs 0 < min_cfm < max_cfm")
     try:
         broker = urlparse(settings.mqtt.url)
         host = broker.hostname
@@ -586,6 +762,7 @@ def main() -> None:
         client.tls_set()
     client.will_set(device.availability_topic, "offline", qos=1, retain=True)
     requests: queue.Queue[bool] = queue.Queue(maxsize=1)
+    commands: queue.Queue[Measurements] = queue.Queue()
     connected = threading.Event()
 
     def on_connect(
@@ -595,14 +772,22 @@ def main() -> None:
         reason: mqtt.ReasonCode,
         _properties: mqtt.Properties | None,
     ) -> None:
-        publish_discovery(client, device, reason, poll_interval, probes_enabled)
+        publish_discovery(client, device, reason, poll_interval, probes_enabled, limits)
         if not reason.is_failure:
             connected.set()
 
     def on_message(_client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
-        if message.topic == device.refresh_topic and message.payload == b"PRESS" and not message.retain:
-            with suppress(queue.Full):
-                requests.put_nowait(True)
+        if message.retain:
+            return
+        if message.topic == device.refresh_topic:
+            if message.payload == b"PRESS":
+                with suppress(queue.Full):
+                    requests.put_nowait(True)
+        elif limits is not None:
+            try:
+                commands.put(parse_target_command(device, limits, message.topic, message.payload))
+            except ValueError as error:
+                print(f"Airflow target command rejected: {error}", file=sys.stderr, flush=True)
 
     if probes_enabled:
         client.on_message = on_message
@@ -617,7 +802,7 @@ def main() -> None:
     attributes[4] = attributes[5] = termios.B38400
     termios.tcsetattr(fd, termios.TCSANOW, attributes)
     client.loop_start()
-    run_bridge(client, fd, device, probes_enabled, poll_interval, requests, connected)
+    run_bridge(client, fd, device, probes_enabled, poll_interval, requests, connected, commands, limits is not None)
 
 
 class PublishedReading(msgspec.Struct, frozen=True):
@@ -633,11 +818,15 @@ def run_bridge(
     poll_interval: int,
     requests: queue.Queue[bool],
     connected: threading.Event,
+    commands: queue.Queue[Measurements],
+    targets_writable: bool,
 ) -> None:
     buffer = bytearray()
     refresh = MeasurementRefresh()
     last_serial = time.monotonic()
     next_poll = last_serial + PROBE_COOLDOWN_SECONDS if poll_interval else float("inf")
+    next_target_read = last_serial + SERIAL_IDLE_TIMEOUT if targets_writable else float("inf")
+    changes: Measurements = {}
     last_publish: dict[Register, PublishedReading] = {}
     last_online: float | None = None
     last_status = None
@@ -653,7 +842,19 @@ def run_bridge(
             last_publish.clear()
             last_online = None
             last_status = None
-        scheduled = now >= max(next_poll, refresh.last_sent + PROBE_COOLDOWN_SECONDS)
+        with suppress(queue.Empty):
+            while True:
+                changes |= commands.get_nowait()
+        if (
+            (changes or now >= next_target_read)
+            and not refresh.pending
+            and not refresh.locked
+            and client.is_connected()
+        ):
+            refresh.request_targets(now, changes)
+            changes = {}
+            next_target_read = now + TARGET_READ_INTERVAL
+        scheduled = not refresh.for_targets and now >= max(next_poll, refresh.last_sent + PROBE_COOLDOWN_SECONDS)
         if scheduled:
             next_poll = now + poll_interval
         manual = False
@@ -672,7 +873,12 @@ def run_bridge(
         if sample is not None and client.is_connected():
             for register, value in sample.items():
                 key = FIELDS[register].key
-                if client.publish(f"{device.topic}/{key}", str(value)).rc == mqtt.MQTT_ERR_SUCCESS:
+                if register in TARGETS:
+                    report_time = datetime.now(UTC).isoformat(timespec="seconds")
+                    published = publish_target(client, device, key, value, report_time)
+                else:
+                    published = client.publish(f"{device.topic}/{key}", str(value))
+                if published.rc == mqtt.MQTT_ERR_SUCCESS:
                     last_publish[register] = PublishedReading(now, value)
         if (
             probes_enabled
