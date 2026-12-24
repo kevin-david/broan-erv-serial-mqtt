@@ -458,6 +458,23 @@ class TargetCommandTest(unittest.TestCase):
                 monitor.parse_target_command(device, limits, topic + key, payload)
 
 
+class TargetDiscoveryTest(unittest.TestCase):
+    def test_each_target_has_either_a_sensor_or_a_control(self) -> None:
+        device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
+        for limits in (None, monitor.TargetSettings(35, 106)):
+            client = RecordingClient()
+            with patch.object(client, "subscribe"):
+                monitor.publish_discovery(client, device, mqtt.ReasonCode(mqtt.PacketTypes.CONNACK), 60, True, limits)
+            published = dict(client.published)
+            for key in monitor.TARGET_BY_KEY:
+                with self.subTest(key=key, writable=limits is not None):
+                    sensor = published[f"homeassistant/sensor/attic/{key}/config"]
+                    number = published[f"homeassistant/number/attic/{key}/config"]
+                    shown, removed = (sensor, number) if limits is None else (number, sensor)
+                    self.assertEqual(removed, str(b""))
+                    self.assertIn("last_reported_at", shown)
+
+
 class LoopStopped(Exception):
     """The simulated clock reached the end of the scenario."""
 

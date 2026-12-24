@@ -219,6 +219,9 @@ TARGET_PAIRS = (
 )
 TARGETS = tuple(register for pair in TARGET_PAIRS for register in pair)
 TARGET_BY_KEY = {FIELDS[register].key: register for register in TARGETS}
+TARGET_ATTRIBUTES = (
+    "{{ {'last_reported_at': value_json.last_reported_at, 'timestamp_source': value_json.timestamp_source} | tojson }}"
+)
 TOUCHSCREEN_READINGS = {Register.TOUCHSCREEN_HUMIDITY, Register.TOUCHSCREEN_TEMPERATURE}
 
 
@@ -253,6 +256,11 @@ def publish_discovery(
     }
     for register, field in FIELDS.items():
         name, key, unit, expiry = field.name, field.key, field.unit, field.expiry
+        config_topic = f"homeassistant/sensor/{device.id}/{key}/config"
+        if limits is not None and register in TARGETS:
+            # The number control shows the same reported value.
+            client.publish(config_topic, b"", qos=1, retain=True)
+            continue
         config: dict[str, object] = {
             "name": name,
             "unique_id": f"{device.id}_{key}",
@@ -264,10 +272,7 @@ def publish_discovery(
                 state_topic=topic,
                 value_template="{{ value_json.value }}",
                 json_attributes_topic=topic,
-                json_attributes_template=(
-                    "{{ {'last_reported_at': value_json.last_reported_at,"
-                    " 'timestamp_source': value_json.timestamp_source} | tojson }}"
-                ),
+                json_attributes_template=TARGET_ATTRIBUTES,
             )
         else:
             if poll_interval and register in PROBE_ORDER:
@@ -304,7 +309,7 @@ def publish_discovery(
             )
         elif register is Register.WARNING:
             config.update(entity_category="diagnostic", icon="mdi:alert-outline")
-        client.publish(f"homeassistant/sensor/{device.id}/{key}/config", json.dumps(config), qos=1, retain=True)
+        client.publish(config_topic, json.dumps(config), qos=1, retain=True)
     for key, register in TARGET_BY_KEY.items():
         topic = f"homeassistant/number/{device.id}/{key}/config"
         if limits is None:
@@ -317,6 +322,8 @@ def publish_discovery(
             "availability_topic": device.availability_topic,
             "state_topic": f"{device.topic}/last_reported/{key}",
             "value_template": "{{ value_json.value }}",
+            "json_attributes_topic": f"{device.topic}/last_reported/{key}",
+            "json_attributes_template": TARGET_ATTRIBUTES,
             "command_topic": f"{device.target_topic}/{key}",
             "retain": False,
             "qos": 0,

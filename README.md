@@ -50,7 +50,7 @@ If the bridge reports a recovery lock, it stops transmitting until it restarts. 
 
 ## Experimental airflow targets
 
-Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `min_cfm` and `max_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls for the MIN, MED, and MAX supply and exhaust targets. Remove the table to remove the controls.
+Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `min_cfm` and `max_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls for the MIN, MED, and MAX supply and exhaust targets. They replace the read-only target sensors. Remove the table to go back to the sensors.
 
 Each request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads the values back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
 
