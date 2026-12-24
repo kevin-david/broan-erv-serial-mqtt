@@ -154,6 +154,8 @@ HANDOFF_MIN_AGE = 0.005
 HANDOFF_MAX_AGE = 0.008
 # A target write takes 5.7 ms on the wire. The ERV ends the handoff after 13 to 17 ms.
 WRITE_HANDOFF_MAX_AGE = 0.006
+# After a longer stall, the bridge does not know when the bytes in the serial buffer arrived.
+MAX_STALL = 0.001
 MODE_MAX_AGE = 3
 REFRESH_TIMEOUT = 10
 REPLY_TIMEOUT = 0.5
@@ -729,8 +731,11 @@ class MeasurementRefresh:
                 return self.collect_sample()
             self.finish_refresh("No eligible handoff")
             return
+        # MED must be restored after a MIN or MAX write, even if the ERV is now idle.
+        restoring = len(self.writes) == 1 and self.changes.keys().isdisjoint(MED_TARGETS)
         if (
             self.handoff is None
+            or (self.writes and not restoring and self.mode not in RUNNING_MODES)
             or not HANDOFF_MIN_AGE <= now - self.handoff <= (WRITE_HANDOFF_MAX_AGE if self.writes else HANDOFF_MAX_AGE)
             or now - self.mode_at > MODE_MAX_AGE
             or self.touch_reads < RECOVERY_EXCHANGES
@@ -870,7 +875,7 @@ def run_bridge(
 ) -> None:
     buffer = bytearray()
     refresh = MeasurementRefresh(commands, limits)
-    last_serial = time.monotonic()
+    last_serial = last_wait = time.monotonic()
     next_poll = last_serial + PROBE_COOLDOWN_SECONDS if poll_interval else float("inf")
     last_publish: dict[Register, PublishedReading] = {}
     last_online: float | None = None
@@ -884,6 +889,7 @@ def run_bridge(
             raise RuntimeError("No valid Broan traffic in 30 seconds")
         if connected.is_set():
             connected.clear()
+            commands.clear()
             last_publish.clear()
             last_online = None
             last_status = None
@@ -929,7 +935,10 @@ def run_bridge(
         if refresh.pending and refresh.sent is None and refresh.handoff is not None:
             until_send = refresh.handoff + HANDOFF_MIN_AGE - time.monotonic()
             timeout = max(0, until_send) if until_send > HANDOFF_MIN_AGE - HANDOFF_MAX_AGE else timeout
-        if not select.select([fd], [], [], timeout)[0]:
+        stalled = time.monotonic() - last_wait > MAX_STALL
+        ready = select.select([fd], [], [], timeout)[0]
+        last_wait = time.monotonic()
+        if not ready:
             continue
         chunk = os.read(fd, RX_BUFFER_SIZE)
         if not chunk:
@@ -971,6 +980,8 @@ def run_bridge(
                         device.reading_topic(key), str(value)
                     ).rc == mqtt.MQTT_ERR_SUCCESS:
                         last_publish[register] = PublishedReading(now, value)
+        if stalled:
+            refresh.handoff = None
 
 
 if __name__ == "__main__":

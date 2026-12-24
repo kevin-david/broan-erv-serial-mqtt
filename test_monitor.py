@@ -240,13 +240,14 @@ class BridgeLoopTest(unittest.TestCase):
         self.on_sent: Callable[[bytes], None] = lambda _payload: None
         self.silent_until = self.no_handoff_until = 0.0
         self.oversleep = 0.0
+        self.mode = 4
 
     def add_cycle(self) -> None:
         if self.next_cycle < self.silent_until:
             self.next_cycle += self.CYCLE
             return
         exchange = packet(0x10, 0x12, bytes.fromhex("20 07 20")) + packet(
-            0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00")
+            0x12, 0x10, bytes.fromhex("21 07 20 04") + bytes((self.mode, 0, 0, 0))
         )
         self.events += [(self.next_cycle, exchange), (self.next_cycle + 0.01, exchange)]
         if self.next_cycle < self.no_handoff_until:
@@ -354,7 +355,6 @@ class BridgeLoopTest(unittest.TestCase):
 
     def go_online(self) -> None:
         self.client.online = True
-        self.connected.set()
 
     def test_med_change_matches_touchscreen_write_and_is_reported(self) -> None:
         for lost_acknowledgement in (0, 1):
@@ -408,6 +408,24 @@ class BridgeLoopTest(unittest.TestCase):
                 self.command(med_exhaust_target=payload)()
         with self.assertRaises(ValueError):
             self.command(power_draw="55")()
+
+    def test_idle_erv_gets_no_new_change_but_med_is_restored(self) -> None:
+        def go_idle_at(request: int) -> Callable[[bytes], None]:
+            def go_idle(_payload: bytes) -> None:
+                if len(self.sent) == request:
+                    self.mode = 0
+
+            return go_idle
+
+        reads = len(monitor.TARGETS)
+        for request, writes in ((reads - 1, 0), (reads + 1, 2)):
+            with self.subTest(idle_at_request=request):
+                self.setUp()
+                self.on_sent = go_idle_at(request)
+                self.actions = [(3.0, self.command(max_exhaust_target="90"))]
+                self.run_loop(20)
+                self.assertEqual(len(self.target_writes()), writes)
+                self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))
 
     def test_failed_med_restore_is_reported_and_not_repeated(self) -> None:
         self.ignored_writes = {"0622"}
@@ -505,28 +523,37 @@ class BridgeLoopTest(unittest.TestCase):
                     self.assertEqual(self.sent, [])
 
     def test_mqtt_outage_does_not_lose_results_or_apply_old_commands(self) -> None:
-        self.actions = [
-            (3.0, self.command(med_exhaust_target="59")),
-            (3.2, self.command(max_exhaust_target="90")),
-            (3.2, lambda: self.requests.put(True)),
-            (3.3, self.go_offline),
-            (20.0, self.go_online),
-        ]
-        self.run_loop(60)
-        self.assertEqual((self.registers["0822"], self.registers["0f50"]), (59, 106))
-        self.assertEqual(self.reported_target("med_exhaust_target"), 59)
-        self.assertEqual(len(self.times_read(monitor.Register.POWER)), 1)
+        # MQTT can be online before the bridge gets the connection event. The bridge does
+        # not see an outage that starts and ends between two loop passes.
+        for online_at, event_at in ((20.0, 25.0), (3.3, 3.3)):
+            with self.subTest(online_at=online_at):
+                self.setUp()
+                self.actions = [
+                    (3.0, self.command(med_exhaust_target="59")),
+                    (3.2, self.command(max_exhaust_target="90")),
+                    (3.2, lambda: self.requests.put(True)),
+                    (3.3, self.go_offline),
+                    (online_at, self.go_online),
+                    (event_at, self.connected.set),
+                ]
+                self.run_loop(60)
+                self.assertEqual((self.registers["0822"], self.registers["0f50"]), (59, 106))
+                self.assertEqual(self.reported_target("med_exhaust_target"), 59)
+                self.assertEqual(len(self.times_read(monitor.Register.POWER)), 1)
 
     def test_requests_stay_inside_the_handoff_window(self) -> None:
-        def slow_publish() -> None:
-            self.now += 0.005
+        def stall() -> None:
+            self.now += publish_time
 
-        for oversleep in (0.0, 0.0015):
-            with self.subTest(oversleep=oversleep):
+        for publish_time, oversleep in ((0.005, 0.0), (0.005, 0.0015), (0.024, 0.0)):
+            with self.subTest(publish_time=publish_time, oversleep=oversleep):
                 self.setUp()
                 self.oversleep = oversleep
-                self.client.on_publish_call = slow_publish
-                self.actions = [(3.0, self.command(med_exhaust_target="60"))]
+                self.client.on_publish_call = stall
+                # Uneven times put the stalls at different points of the bus cycle.
+                self.actions = [
+                    (3 + 1.007 * step, self.command(med_exhaust_target=str(59 + step % 2))) for step in range(100)
+                ]
                 self.run_loop(120, poll_interval=60)
                 self.assertGreater(len(self.sent), 5)
                 for when, payload in self.sent:
