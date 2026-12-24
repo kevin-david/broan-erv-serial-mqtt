@@ -171,7 +171,13 @@ class PollingScenarioTest(unittest.TestCase):
     def test_poll_stops_transmitting_when_touchscreen_does_not_resume(self) -> None:
         self.assertIsNone(self.run_poll(stall=True))
 
-    def run_poll(self, *, stall: bool) -> monitor.Measurements | None:
+    def test_poll_retries_first_missed_register_after_other_reads(self) -> None:
+        sample = self.run_poll(stall=False, retry_value=2142.0)
+        assert sample is not None
+        self.assertEqual(set(sample), set(monitor.PROBE_ORDER))
+        self.assertEqual(sample[monitor.Register.EXHAUST_FAN_SPEED], 2142.0)
+
+    def run_poll(self, *, stall: bool, retry_value: float | None = None) -> monitor.Measurements | None:
         refresh = monitor.MeasurementRefresh()
         mode_request = packet(0x10, 0x12, bytes.fromhex("20 07 20"))
         medium = packet(0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00"))
@@ -197,7 +203,14 @@ class PollingScenarioTest(unittest.TestCase):
             bus.settimeout(0.2)
             fd = transport.fileno()
             for index, (register, value) in enumerate(
-                (("0510", 70.0), ("0610", 55.0), ("0310", 1800.0), ("0410", None), ("2350", 45.0))
+                (
+                    ("0510", 70.0),
+                    ("0610", 55.0),
+                    ("0310", 1800.0),
+                    ("0410", None),
+                    ("2350", 45.0),
+                    ("0410", retry_value),
+                )
             ):
                 now = 10.1 + index * 0.7
                 handoff(now)
@@ -222,7 +235,9 @@ class PollingScenarioTest(unittest.TestCase):
                 self.assertIsNone(refresh.advance_refresh(fd, now + 0.547, bytearray()))
                 touchscreen_exchanges(now + 0.56, 1)
                 result = refresh.advance_refresh(fd, now + 0.58, bytearray())
-                if index < 4:
+                if index < 5:
                     self.assertIsNone(result)
-        self.assertEqual(refresh.status, "Partial refresh; supply pair complete")
+        self.assertEqual(
+            refresh.status, "Refreshed" if retry_value is not None else "Partial refresh; supply pair complete"
+        )
         return result

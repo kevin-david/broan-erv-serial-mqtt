@@ -42,7 +42,7 @@ First confirm that receive-only capture works, if you have an applicable control
 
 Set `polling.enabled = true` in `settings.toml` and restart the bridge. The service account now needs read and write access to the port. Use the **Refresh airflow and RPM** button in Home Assistant. Leave `polling.interval_seconds = 0` for manual refresh only. To poll every five minutes, set it to `300`. Check that the touchscreen still works while the bridge polls.
 
-Each refresh reads supply airflow, exhaust airflow, both fan speeds, and ERV power. The bridge sends one request per touchscreen handoff. It waits for normal touchscreen traffic before sending another request. If it misses one reply and the touchscreen traffic resumes, the bridge keeps going and publishes the values it received. A missing value expires on its usual timer. Manual and scheduled refreshes share a 60-second cooldown after the last request.
+Each refresh reads supply airflow, exhaust airflow, both fan speeds, and ERV power. The bridge sends one request per touchscreen handoff and waits for normal touchscreen traffic before sending another request. It retries the first missed read once at the end of the refresh, within the same deadline, and publishes the values it received. A missing value expires on its usual timer. Manual and scheduled refreshes share a 60-second cooldown after the last request.
 
 Two of four four-register trials returned valid replies when the request started about 3 ms after the handoff acknowledgement. A five-register trial failed its checksum and contained bytes that matched a touchscreen request. The captures suggest that the touchscreen and ERV sometimes transmit at the same time, thus, we stick to single register reads in this configuration.
 

@@ -389,6 +389,7 @@ class MeasurementRefresh:
         self.mode_at = self.last_sent = float("-inf")
         self.passive: dict[Register, tuple[float, Reading]] = {}
         self.pending: list[Register] = []
+        self.retry: Register | None = None
         self.deadline = 0
         self.sent: float | None = None
         self.sample: Measurements = {}
@@ -436,6 +437,7 @@ class MeasurementRefresh:
             self.status = "Waiting for a running mode"
         else:
             self.pending = list(PROBE_ORDER)
+            self.retry = None
             self.mode_changed = False
             self.deadline = now + REFRESH_TIMEOUT
             self.status = "Queued"
@@ -499,6 +501,11 @@ class MeasurementRefresh:
                     self.finish_refresh("Mode changed; refresh canceled")
                     return
                 self.pending.pop(0)
+                if register not in self.sample and self.retry is None:
+                    self.retry = register
+                    self.pending.append(register)
+                elif register == self.retry and register in self.sample:
+                    print(f"Refresh recovered on retry: {FIELDS[register].key}", flush=True)
                 self.sent = None
                 if self.pending:
                     self.status = "Waiting for handoff"
