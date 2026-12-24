@@ -339,10 +339,13 @@ class BridgeLoopTest(unittest.TestCase):
         def send() -> None:
             device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
             for key, payload in targets.items():
-                command = monitor.parse_target_command(
-                    device, monitor.TargetSettings(35, 106), f"erv/attic/set_target/{key}", payload.encode()
+                monitor.queue_target_command(
+                    self.commands,
+                    device,
+                    monitor.TargetSettings(35, 106),
+                    f"erv/attic/set_target/{key}",
+                    payload.encode(),
                 )
-                self.commands[command.register] = command.cfm
 
         return send
 
@@ -412,7 +415,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.run_loop(100)
         self.assertEqual(len(self.target_writes()), 2)
         self.assertAlmostEqual(float(str(self.reported_target("med_exhaust_target"))), 57)
-        self.assertIn("MED may be reset", self.published("probe_status")[-1])
+        self.assertIn("MED not verified", self.published("probe_status")[-1])
 
     def test_reset_of_a_target_that_was_not_written_is_reported(self) -> None:
         def reset_min(payload: bytes) -> None:
@@ -447,7 +450,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.run_loop(45)
         self.assertEqual(self.target_writes(), [])
         self.assertEqual([self.reported_target(key) for key in monitor.TARGET_BY_KEY], [35, 35, 70, 55, 106, 106])
-        self.assertIn("No eligible handoff for a target write", self.published("probe_status"))
+        self.assertIn("No eligible handoff for a target write; MED not verified", self.published("probe_status"))
 
     def test_bridge_stops_transmitting_when_the_touchscreen_does_not_recover(self) -> None:
         def silence_touchscreen(payload: bytes) -> None:
@@ -458,7 +461,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.actions = [(3.0, self.command(max_exhaust_target="90")), (60.0, self.command(max_exhaust_target="91"))]
         self.run_loop(200, poll_interval=60)
         self.assertEqual(self.sent[-1][1], self.target_writes()[0])
-        self.assertEqual(self.published("probe_status")[-1], "Locked: touchscreen did not recover; MED may be reset")
+        self.assertEqual(self.published("probe_status")[-1], "Locked: touchscreen did not recover; MED not verified")
 
     def test_poll_retries_one_missed_reading_and_publishes_the_rest(self) -> None:
         for lost, exhaust_speed in ((1, ["2100"]), (2, [])):

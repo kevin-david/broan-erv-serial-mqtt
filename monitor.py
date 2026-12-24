@@ -268,11 +268,6 @@ def publish_discovery(
     }
     for register, field in FIELDS.items():
         name, key, unit, expiry = field.name, field.key, field.unit, field.expiry
-        config_topic = device.discovery_topic("sensor", key)
-        if limits is not None and register in TARGETS:
-            # The number control shows the same reported value.
-            client.publish(config_topic, b"", qos=1, retain=True)
-            continue
         config: dict[str, object] = {
             "name": name,
             "unique_id": f"{device.id}_{key}",
@@ -286,6 +281,26 @@ def publish_discovery(
                 json_attributes_topic=topic,
                 json_attributes_template=TARGET_ATTRIBUTES,
             )
+            # A target has a control or a sensor, not both. They show the same reported value.
+            unused = "number" if limits is None else "sensor"
+            client.publish(device.discovery_topic(unused, key), b"", qos=1, retain=True)
+            if limits is not None:
+                config.update(
+                    unique_id=f"{device.id}_{key}_control",
+                    availability_topic=device.availability_topic,
+                    command_topic=device.target_topic(key),
+                    retain=False,
+                    qos=0,
+                    min=limits.lowest_cfm,
+                    max=limits.highest_cfm,
+                    step=1,
+                    mode="box",
+                    device_class="volume_flow_rate",
+                    unit_of_measurement="ft³/min",
+                    entity_category="config",
+                )
+                client.publish(device.discovery_topic("number", key), json.dumps(config), qos=1, retain=True)
+                continue
         else:
             if poll_interval and register in PROBE_ORDER:
                 expiry = poll_interval + POLL_EXPIRY_GRACE_SECONDS
@@ -321,33 +336,7 @@ def publish_discovery(
             )
         elif register is Register.WARNING:
             config.update(entity_category="diagnostic", icon="mdi:alert-outline")
-        client.publish(config_topic, json.dumps(config), qos=1, retain=True)
-    for key, register in TARGET_BY_KEY.items():
-        topic = device.discovery_topic("number", key)
-        if limits is None:
-            client.publish(topic, b"", qos=1, retain=True)
-            continue
-        number = {
-            "name": FIELDS[register].name,
-            "unique_id": f"{device.id}_{key}_control",
-            "device": device_info,
-            "availability_topic": device.availability_topic,
-            "state_topic": device.last_reported_topic(key),
-            "value_template": "{{ value_json.value }}",
-            "json_attributes_topic": device.last_reported_topic(key),
-            "json_attributes_template": TARGET_ATTRIBUTES,
-            "command_topic": device.target_topic(key),
-            "retain": False,
-            "qos": 0,
-            "min": limits.lowest_cfm,
-            "max": limits.highest_cfm,
-            "step": 1,
-            "mode": "box",
-            "device_class": "volume_flow_rate",
-            "unit_of_measurement": "ft³/min",
-            "entity_category": "config",
-        }
-        client.publish(topic, json.dumps(number), qos=1, retain=True)
+        client.publish(device.discovery_topic("sensor", key), json.dumps(config), qos=1, retain=True)
     if limits is not None:
         client.subscribe([(device.target_topic(key), 0) for key in TARGET_BY_KEY])
     button_config_topic = device.discovery_topic("button", "refresh_airflow")
@@ -454,24 +443,21 @@ def decode_readings(frame: bytes) -> FrameReadings:
     return decoded if cursor == len(frame) - TRAILER_SIZE else FrameReadings()
 
 
-class TargetCommand(msgspec.Struct, frozen=True):
-    register: Register
-    cfm: int
-
-
 class TargetPlan(msgspec.Struct, frozen=True):
     writes: list[bytes]
     # The ERV must report these values for all six targets after the writes.
     expected: Measurements
 
 
-def parse_target_command(device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes) -> TargetCommand:
+def queue_target_command(
+    commands: dict[Register, int], device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes
+) -> None:
     register = {device.target_topic(key): register for key, register in TARGET_BY_KEY.items()}.get(topic)
     if register is None:
         raise ValueError(f"unknown target {topic}")
     cfm = int(payload)
     check_target_limits(limits, register, cfm)
-    return TargetCommand(register, cfm)
+    commands[register] = cfm
 
 
 def check_target_limits(limits: TargetSettings, register: Register, cfm: float) -> None:
@@ -520,7 +506,6 @@ class MeasurementRefresh:
         self.answered = False
         self.for_targets = False
         self.changes: Measurements = {}
-        self.medium_at_risk = False
         self.writes: list[bytes] = []
         self.expected: Measurements = {}
         self.sample: Measurements = {}
@@ -532,15 +517,14 @@ class MeasurementRefresh:
         self.status: str | RefreshStatus = RefreshStatus.READY
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
-        if self.medium_at_risk:
-            status = f"{status}; MED may be reset"
+        if any(self.sample.get(register) != self.expected[register] for register in MED_TARGETS if self.expected):
+            status = f"{status}; MED not verified"
         if self.for_targets:
             print(f"Airflow targets: {status}", flush=True)
         self.pending.clear()
         self.writes.clear()
         self.sample.clear()
         self.changes = {}
-        self.medium_at_risk = False
         self.expected = {}
         self.for_targets = False
         self.cancel_reason = None
@@ -589,8 +573,7 @@ class MeasurementRefresh:
         if not ready:
             self.finish_refresh("Targets not changed; the ERV is not in a running mode")
             return
-        if now >= self.next_target_read:
-            self.next_target_read = now + TARGET_READ_INTERVAL
+        self.next_target_read = now + TARGET_READ_INTERVAL
         self.start_reads(TARGETS, now)
 
     def start_reads(self, registers: Iterable[Register], now: float) -> None:
@@ -611,9 +594,6 @@ class MeasurementRefresh:
                 status = "Targets differ from the requested values"
             else:
                 status = "Targets confirmed"
-            if all(sample.get(register) == self.expected[register] for register in MED_TARGETS):
-                self.medium_at_risk = False
-            self.schedule_target_read(now)
         elif len(sample) != len(TARGETS):
             status = "Targets not changed; current values incomplete" if self.changes else "Targets partly read"
         elif self.limits is None or not self.changes:
@@ -630,8 +610,9 @@ class MeasurementRefresh:
                     self.start_reads(TARGETS, now)
                     return
                 status = "Targets already set"
-        if len(sample) == len(TARGETS):
-            self.next_target_read = now + TARGET_READ_INTERVAL
+        # Only a change gets an early new read. An unreadable register must not cause a fast loop.
+        if self.changes and len(sample) != len(TARGETS):
+            self.schedule_target_read(now)
         self.finish_refresh(status)
         return sample
 
@@ -760,8 +741,6 @@ class MeasurementRefresh:
             return
         if self.writes:
             payload = self.writes[0]
-            if len(self.writes) > 1:
-                self.medium_at_risk = True
             # MED must get its own time after a MIN or MAX write resets it.
             self.deadline = now + REFRESH_TIMEOUT
             self.status = "Writing airflow targets"
@@ -853,11 +832,9 @@ def main() -> None:
                     requests.put_nowait(True)
         elif limits is not None:
             try:
-                command = parse_target_command(device, limits, message.topic, message.payload)
+                queue_target_command(commands, device, limits, message.topic, message.payload)
             except ValueError as error:
                 print(f"Airflow target command rejected: {error}", file=sys.stderr, flush=True)
-            else:
-                commands[command.register] = command.cfm
 
     if probes_enabled:
         client.on_message = on_message
