@@ -151,6 +151,7 @@ RECOVERY_TIMEOUT = 3
 RECOVERY_EXCHANGES = 3
 PASSIVE_SAMPLE_MAX_AGE = 2
 TARGET_READ_INTERVAL = 600
+TARGET_REREAD_DELAY = 5
 
 
 class Register(StrEnum):
@@ -483,12 +484,14 @@ class MeasurementRefresh:
         self.deadline = 0
         self.sent: float | None = None
         self.answered = False
-        self.for_targets = self.touch_wrote_targets = False
+        self.for_targets = False
+        # Set when the ERV may hold targets that the bridge has not read.
+        self.targets_unknown = False
         self.changes: Measurements = {}
         self.writes: list[bytes] = []
         self.expected: Measurements = {}
         self.sample: Measurements = {}
-        self.mode_changed = False
+        self.cancel_reason: str | None = None
         self.touch_reads = 0
         self.touch_pending = self.yielded = False
         self.handoff: float | None = None
@@ -503,9 +506,17 @@ class MeasurementRefresh:
         self.sample.clear()
         self.changes = {}
         self.expected = {}
-        self.for_targets = self.touch_wrote_targets = False
+        self.for_targets = False
+        self.cancel_reason = None
         self.sent = None
         self.status = status
+
+    def cancel_refresh(self, reason: str) -> None:
+        """Stop now, or after the touchscreen recovers from a request on the bus."""
+        if self.sent is None:
+            self.finish_refresh(reason)
+        else:
+            self.cancel_reason = reason
 
     def collect_sample(self) -> Measurements:
         sample = self.sample.copy()
@@ -536,7 +547,6 @@ class MeasurementRefresh:
         self.pending = list(registers)
         self.sample.clear()
         self.retry = None
-        self.mode_changed = False
         self.deadline = now + REFRESH_TIMEOUT
         self.status = "Queued"
 
@@ -551,6 +561,7 @@ class MeasurementRefresh:
                 status = "Targets differ from the requested values"
             else:
                 status = "Targets confirmed"
+                self.targets_unknown = False
         elif len(sample) != len(TARGETS):
             status = "Targets not changed; current values incomplete" if self.changes else "Targets partly read"
         elif not self.changes:
@@ -605,11 +616,10 @@ class MeasurementRefresh:
             and payload[1:3].hex() in TARGETS
         ):
             print(f"Touchscreen wrote airflow targets: {payload.hex(' ')}", flush=True)
+            self.targets_unknown = True
             # Do not overwrite a choice made on the touchscreen with older values.
-            if self.for_targets and self.sent is None:
-                self.finish_refresh("Targets changed on touchscreen; request canceled")
-            elif self.for_targets:
-                self.touch_wrote_targets = True
+            if self.for_targets:
+                self.cancel_refresh("Targets changed on touchscreen; request canceled")
         if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
             if self.touch_pending:
                 self.touch_reads += 1
@@ -620,10 +630,7 @@ class MeasurementRefresh:
                     self.passive.clear()
                     # Saved targets do not depend on the running mode.
                     if self.pending and not self.for_targets:
-                        if self.sent is None:
-                            self.finish_refresh("Mode changed; refresh canceled")
-                        else:
-                            self.mode_changed = True
+                        self.cancel_refresh("Mode changed; refresh canceled")
                 self.mode, self.mode_at = mode, now
             for register, value in decoded.values.items():
                 if register in PROBE_ORDER:
@@ -657,11 +664,8 @@ class MeasurementRefresh:
         if self.sent is not None:
             if (self.answered or now - self.sent >= REPLY_TIMEOUT) and self.touch_reads >= RECOVERY_EXCHANGES:
                 self.sent = None
-                if self.mode_changed:
-                    self.finish_refresh("Mode changed; refresh canceled")
-                    return
-                if self.touch_wrote_targets:
-                    self.finish_refresh("Targets changed on touchscreen; request canceled")
+                if self.cancel_reason is not None:
+                    self.finish_refresh(self.cancel_reason)
                     return
                 if self.writes:
                     # Never resend a write. The reads that follow show whether it worked.
@@ -700,6 +704,7 @@ class MeasurementRefresh:
             return
         if self.writes:
             payload = self.writes[0]
+            self.targets_unknown = True
             self.status = "Writing airflow targets"
         else:
             payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
@@ -849,6 +854,9 @@ def run_bridge(
         with suppress(queue.Empty):
             while True:
                 changes |= commands.get_nowait()
+        if refresh.targets_unknown and not refresh.pending:
+            refresh.targets_unknown = False
+            next_target_read = min(next_target_read, now + TARGET_REREAD_DELAY)
         if (
             (changes or now >= next_target_read)
             and not refresh.pending

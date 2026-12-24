@@ -266,6 +266,7 @@ class TargetWriteTest(unittest.TestCase):
         self.now = 10.0
         self.accept_writes = self.acknowledge = True
         self.unreadable: set[str] = set()
+        self.write_makes_unreadable: str | None = None
         self.touchscreen_write_during: int | None = None
 
     def observe(self, data: bytes) -> None:
@@ -286,6 +287,8 @@ class TargetWriteTest(unittest.TestCase):
                 self.observe(reading(0x13, register, self.registers[register]))
             return
         self.writes.append(payload)
+        if self.write_makes_unreadable is not None:
+            self.unreadable.add(self.write_makes_unreadable)
         if self.accept_writes:
             for offset in (1, 8):
                 (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
@@ -339,6 +342,7 @@ class TargetWriteTest(unittest.TestCase):
         self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))
         self.assertEqual(self.writes[1:], [MED_WRITE])
         self.assertEqual(self.refresh.status, "Targets confirmed")
+        self.assertFalse(self.refresh.targets_unknown)
 
     def test_read_only_and_already_set_requests_do_not_write(self) -> None:
         result = self.run_request({})
@@ -378,6 +382,13 @@ class TargetWriteTest(unittest.TestCase):
         self.assertIsNone(self.run_request({monitor.Register.MED_EXHAUST_TARGET: 60.0}))
         self.assertEqual(self.refresh.status, "Targets changed on touchscreen; request canceled")
         self.assertEqual(self.writes, [])
+        self.assertTrue(self.refresh.targets_unknown)
+
+    def test_unconfirmed_write_asks_for_another_read(self) -> None:
+        self.write_makes_unreadable = "0f50"
+        self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
+        self.assertEqual(self.refresh.status, "Targets written; not confirmed")
+        self.assertTrue(self.refresh.targets_unknown)
 
     def test_write_is_not_sent_late_in_the_handoff(self) -> None:
         self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0}, delay=0.007)
