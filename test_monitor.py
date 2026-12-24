@@ -161,301 +161,8 @@ def stop_process(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-class PollingScenarioTest(unittest.TestCase):
-    def test_poll_continues_after_missed_exhaust_reply_and_publishes_other_values(self) -> None:
-        self.assertEqual(
-            self.run_poll(stall=False),
-            {
-                monitor.Register.SUPPLY_AIRFLOW: 70.0,
-                monitor.Register.EXHAUST_AIRFLOW: 55.0,
-                monitor.Register.SUPPLY_FAN_SPEED: 1800.0,
-                monitor.Register.POWER: 45.0,
-            },
-        )
-
-    def test_poll_stops_transmitting_when_touchscreen_does_not_resume(self) -> None:
-        self.assertIsNone(self.run_poll(stall=True))
-
-    def test_poll_retries_first_missed_register_after_other_reads(self) -> None:
-        sample = self.run_poll(stall=False, retry_value=2142.0)
-        assert sample is not None
-        self.assertEqual(set(sample), set(monitor.PROBE_ORDER))
-        self.assertEqual(sample[monitor.Register.EXHAUST_FAN_SPEED], 2142.0)
-
-    def run_poll(self, *, stall: bool, retry_value: float | None = None) -> monitor.Measurements | None:
-        refresh = monitor.MeasurementRefresh({}, None)
-        mode_request = packet(0x10, 0x12, bytes.fromhex("20 07 20"))
-        medium = packet(0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00"))
-
-        def observe(data: bytes, now: float) -> None:
-            for frame in monitor.extract_frames(bytearray(data)):
-                refresh.observe_frame(frame, now, monitor.decode_readings(frame))
-
-        def touchscreen_exchanges(now: float, count: int) -> None:
-            for index in range(count):
-                observe(mode_request, now + index * 0.02)
-                observe(medium, now + index * 0.02 + 0.01)
-
-        def handoff(now: float) -> None:
-            observe(packet(0x10, 0x12, b"\x04"), now)
-            observe(packet(0x12, 0x10, b"\x05"), now + 0.001)
-
-        touchscreen_exchanges(9.8, 3)
-        refresh.request_refresh(10)
-        result = None
-        transport, bus = socket.socketpair()
-        with transport, bus:
-            bus.settimeout(0.2)
-            fd = transport.fileno()
-            for index, (register, value) in enumerate(
-                (
-                    ("0510", 70.0),
-                    ("0610", 55.0),
-                    ("0310", 1800.0),
-                    ("0410", None),
-                    ("2350", 45.0),
-                    ("0410", retry_value),
-                )
-            ):
-                now = 10.1 + index * 0.7
-                handoff(now)
-                refresh.advance_refresh(fd, now + 0.007, bytearray())
-                self.assertEqual(bus.recv(64), packet(0x10, 0x13, bytes.fromhex(f"20 {register}")))
-                if value is not None:
-                    observe(reading(0x13, register, value), now + 0.04)
-                if stall:
-                    self.assertIsNone(refresh.advance_refresh(fd, now + 3.1, bytearray()))
-                    touchscreen_exchanges(80, 3)
-                    refresh.request_refresh(80.1)
-                    handoff(80.2)
-                    self.assertIsNone(refresh.advance_refresh(fd, 80.207, bytearray()))
-                    bus.setblocking(False)
-                    with self.assertRaises(BlockingIOError):
-                        bus.recv(64)
-                    self.assertEqual(refresh.status, "Locked: touchscreen did not recover")
-                    return None
-                touchscreen_exchanges(now + 0.07, 2)
-                self.assertIsNone(refresh.advance_refresh(fd, now + 0.53, bytearray()))
-                handoff(now + 0.54)
-                self.assertIsNone(refresh.advance_refresh(fd, now + 0.547, bytearray()))
-                touchscreen_exchanges(now + 0.56, 1)
-                result = refresh.advance_refresh(fd, now + 0.58, bytearray())
-                if index < 5:
-                    self.assertIsNone(result)
-        self.assertEqual(
-            refresh.status, "Refreshed" if retry_value is not None else "Partial refresh; supply pair complete"
-        )
-        return result
-
-
 MED_WRITE = bytes.fromhex("40 06 22 04 00 00 8c 42 08 22 04 00 00 5c 42")
-
-
-class TargetWriteTest(unittest.TestCase):
-    """Drive target requests against a simulated ERV that shares the bus with the touchscreen."""
-
-    @override
-    def setUp(self) -> None:
-        self.refresh = monitor.MeasurementRefresh({}, monitor.TargetSettings(35, 106))
-        self.registers: dict[str, float] = {
-            "0a50": 35,
-            "0b50": 35,
-            "0622": 63.4,
-            "0822": 63.4,
-            "0e50": 106,
-            "0f50": 106,
-        }
-        self.writes: list[bytes] = []
-        self.now = 10.0
-        self.accept_writes = self.acknowledge = True
-        self.unreadable: set[str] = set()
-        self.write_makes_unreadable: str | None = None
-        self.ignore_medium_writes = self.silent_after_write = False
-        self.stall_before_write = 0.0
-        self.touchscreen_write_during: int | None = None
-
-    def observe(self, data: bytes) -> None:
-        for frame in monitor.extract_frames(bytearray(data)):
-            self.refresh.observe_frame(frame, self.now, monitor.decode_readings(frame))
-
-    def exchange(self) -> None:
-        self.now += 0.02
-        self.observe(packet(0x10, 0x12, bytes.fromhex("20 07 20")))
-        self.observe(packet(0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00")))
-
-    def answer(self, request: bytes) -> None:
-        payload = request[5:-2]
-        self.assertEqual(request, packet(0x10, 0x13, payload))
-        if payload[0] == 0x20:
-            register = payload[1:].hex()
-            if register not in self.unreadable:
-                self.observe(reading(0x13, register, self.registers[register]))
-            return
-        self.writes.append(payload)
-        if self.write_makes_unreadable is not None:
-            self.unreadable.add(self.write_makes_unreadable)
-        if self.accept_writes and not (self.ignore_medium_writes and payload[1:3].hex() == "0622"):
-            for offset in (1, 8):
-                (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
-                self.registers[payload[offset : offset + 2].hex()] = value
-            if payload[1:3].hex() == "0e50":
-                # The B160E75RS does this on its own after a MAX write.
-                for low, medium, high in (("0a50", "0622", "0e50"), ("0b50", "0822", "0f50")):
-                    self.registers[medium] = self.registers[low] + 0.4 * (self.registers[high] - self.registers[low])
-        if self.acknowledge:
-            self.observe(packet(0x13, 0x10, b"\x41" + payload[8:10] + payload[1:3]))
-
-    def run_request(self, changes: dict[monitor.Register, float], delay: float = 0.0055) -> monitor.Measurements | None:
-        for _ in range(3):
-            self.exchange()
-        self.refresh.commands.update(changes)
-        self.refresh.next_target_read = self.now
-        self.refresh.request_targets(self.now)
-        transport, bus = socket.socketpair()
-        with transport, bus:
-            bus.setblocking(False)
-            requests = 0
-            for _ in range(2000):
-                if not self.refresh.pending:
-                    return None
-                if self.refresh.writes and self.stall_before_write:
-                    self.now += self.stall_before_write
-                    self.stall_before_write = 0.0
-                    self.exchange()
-                self.observe(packet(0x10, 0x12, b"\x04"))
-                self.observe(packet(0x12, 0x10, b"\x05"))
-                self.now += delay
-                result = self.refresh.advance_refresh(transport.fileno(), self.now, bytearray())
-                if result is not None:
-                    return result
-                try:
-                    request = bus.recv(64)
-                except BlockingIOError:
-                    pass
-                else:
-                    requests += 1
-                    if requests == self.touchscreen_write_during:
-                        self.observe(packet(0x10, 0x12, MED_WRITE))
-                    self.answer(request)
-                if self.silent_after_write and self.writes:
-                    self.now += monitor.RECOVERY_TIMEOUT
-                    return self.refresh.advance_refresh(transport.fileno(), self.now, bytearray())
-                self.exchange()
-        self.fail("Target request did not finish")
-
-    def test_change_matches_captured_touchscreen_write_and_is_confirmed(self) -> None:
-        result = self.run_request({monitor.Register.MED_SUPPLY_TARGET: 70.0, monitor.Register.MED_EXHAUST_TARGET: 55.0})
-        self.assertEqual(self.writes, [MED_WRITE])
-        assert result is not None
-        self.assertEqual([result[register] for register in monitor.TARGETS], [35, 35, 70, 55, 106, 106])
-        self.assertEqual(self.refresh.status, "Targets confirmed")
-
-    def test_max_change_keeps_the_other_side_and_restores_medium(self) -> None:
-        self.registers.update({"0622": 70, "0822": 55})
-        self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
-        self.assertEqual((self.registers["0e50"], self.registers["0f50"]), (106, 90))
-        self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))
-        self.assertEqual(self.writes[1:], [MED_WRITE])
-        self.assertEqual(self.refresh.status, "Targets confirmed")
-
-    def test_read_only_and_already_set_requests_do_not_write(self) -> None:
-        result = self.run_request({})
-        assert result is not None
-        self.assertEqual(set(result), set(monitor.TARGETS))
-        self.run_request({monitor.Register.MAX_SUPPLY_TARGET: 106.0})
-        self.assertEqual(self.refresh.status, "Targets already set")
-        self.assertEqual(self.writes, [])
-
-    def test_out_of_order_target_is_not_written(self) -> None:
-        self.run_request({monitor.Register.MIN_SUPPLY_TARGET: 80.0})
-        self.assertEqual(self.refresh.status, "Targets not changed; keep MIN <= MED <= MAX")
-        self.assertEqual(self.writes, [])
-
-    def test_incomplete_current_values_prevent_a_write(self) -> None:
-        self.unreadable = {"0f50"}
-        self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0})
-        self.assertEqual(self.refresh.status, "Targets not changed; current values incomplete")
-        self.assertEqual(self.writes, [])
-
-    def test_ignored_write_is_reported_and_not_repeated(self) -> None:
-        self.accept_writes = False
-        result = self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0})
-        assert result is not None
-        self.assertEqual(result[monitor.Register.MED_EXHAUST_TARGET], 63.4)
-        self.assertEqual(self.refresh.status, "Targets differ from the requested values")
-        self.assertEqual(len(self.writes), 1)
-
-    def test_lost_acknowledgement_is_settled_by_the_read_back(self) -> None:
-        self.acknowledge = False
-        self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0})
-        self.assertEqual(self.refresh.status, "Targets confirmed")
-        self.assertEqual(len(self.writes), 1)
-
-    def test_touchscreen_change_cancels_the_request(self) -> None:
-        self.touchscreen_write_during = 3
-        self.assertIsNone(self.run_request({monitor.Register.MED_EXHAUST_TARGET: 60.0}))
-        self.assertEqual(self.refresh.status, "Targets changed on touchscreen; request canceled")
-        self.assertEqual(self.writes, [])
-
-    def test_unconfirmed_value_is_not_reported(self) -> None:
-        self.write_makes_unreadable = "0f50"
-        result = self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
-        assert result is not None
-        self.assertNotIn(monitor.Register.MAX_EXHAUST_TARGET, result)
-        self.assertEqual(self.refresh.status, "Targets written; not confirmed")
-        self.assertLessEqual(self.refresh.next_target_read, self.now + monitor.TARGET_REREAD_DELAY)
-
-    def test_medium_is_restored_when_max_is_written_near_the_deadline(self) -> None:
-        self.registers.update({"0622": 70, "0822": 55})
-        self.stall_before_write = monitor.REFRESH_TIMEOUT - 0.5
-        self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
-        self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))
-        self.assertEqual(self.refresh.status, "Targets confirmed")
-
-    def test_copied_value_outside_the_limits_is_not_written(self) -> None:
-        self.registers.update({"0b50": 30, "0822": 32})
-        self.run_request({monitor.Register.MED_SUPPLY_TARGET: 70.0})
-        self.assertEqual(self.refresh.status, "Targets not changed; MED exhaust target 32.0 is outside 35-106 CFM")
-        self.assertEqual(self.writes, [])
-
-    def test_write_is_not_sent_late_in_the_handoff(self) -> None:
-        result = self.run_request({monitor.Register.MED_EXHAUST_TARGET: 55.0}, delay=0.007)
-        self.assertEqual(self.refresh.status, "No eligible handoff for a target write")
-        self.assertEqual(self.writes, [])
-        assert result is not None
-        self.assertEqual(set(result), set(monitor.TARGETS))
-
-    def test_ignored_medium_restore_is_reported(self) -> None:
-        self.registers.update({"0622": 70, "0822": 55})
-        self.ignore_medium_writes = True
-        self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0})
-        self.assertEqual(self.refresh.status, "Targets differ from the requested values; MED may be reset")
-
-    def test_lost_touchscreen_after_max_write_reports_medium(self) -> None:
-        self.silent_after_write = True
-        self.assertIsNone(self.run_request({monitor.Register.MAX_EXHAUST_TARGET: 90.0}))
-        self.assertTrue(self.refresh.locked)
-        self.assertEqual(self.refresh.status, "Locked: touchscreen did not recover; MED may be reset")
-
-
-class TargetCommandTest(unittest.TestCase):
-    def test_only_known_targets_within_limits_are_accepted(self) -> None:
-        device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
-        limits = monitor.TargetSettings(35, 106)
-        topic = "erv/attic/set_target/"
-        self.assertEqual(
-            monitor.parse_target_command(device, limits, topic + "med_exhaust_target", b"55"),
-            (monitor.Register.MED_EXHAUST_TARGET, 55.0),
-        )
-        for key, payload in (
-            ("med_exhaust_target", b"34"),
-            ("med_exhaust_target", b"107"),
-            ("med_exhaust_target", b"nan"),
-            ("med_exhaust_target", b""),
-            ("power_draw", b"55"),
-        ):
-            with self.subTest(key=key, payload=payload), self.assertRaises(ValueError):
-                monitor.parse_target_command(device, limits, topic + key, payload)
+ALWAYS = 1000
 
 
 class TargetDiscoveryTest(unittest.TestCase):
@@ -528,13 +235,23 @@ class BridgeLoopTest(unittest.TestCase):
         self.actions: list[tuple[float, Callable[[], None]]] = []
         self.sent: list[tuple[float, bytes]] = []
         self.handoffs: list[float] = []
-        self.unreadable = ""
+        self.lost_replies: dict[str, int] = {}
+        self.ignored_writes: set[str] = set()
+        self.on_sent: Callable[[bytes], None] = lambda _payload: None
+        self.silent_until = self.no_handoff_until = 0.0
+        self.oversleep = 0.0
 
     def add_cycle(self) -> None:
+        if self.next_cycle < self.silent_until:
+            self.next_cycle += self.CYCLE
+            return
         exchange = packet(0x10, 0x12, bytes.fromhex("20 07 20")) + packet(
             0x12, 0x10, bytes.fromhex("21 07 20 04 04 00 00 00")
         )
         self.events += [(self.next_cycle, exchange), (self.next_cycle + 0.01, exchange)]
+        if self.next_cycle < self.no_handoff_until:
+            self.next_cycle += self.CYCLE
+            return
         # Telemetry in the same chunk makes the bridge publish before it uses the handoff.
         handoff = reading(0x12, "01e0", 10) + packet(0x10, 0x12, b"\x04") + packet(0x12, 0x10, b"\x05")
         self.events.append((self.next_cycle + 0.02, handoff))
@@ -555,7 +272,8 @@ class BridgeLoopTest(unittest.TestCase):
             self.now = max(self.now, self.events[0][0])
             return [0], [], []
         # A real clock always moves between calls.
-        self.now += max(timeout, 0.0001)
+        # Only a real wait can wake up late.
+        self.now += timeout + self.oversleep if timeout else 0.0001
         return [], [], []
 
     def fake_read(self, _fd: int, _size: int) -> bytes:
@@ -565,19 +283,30 @@ class BridgeLoopTest(unittest.TestCase):
 
     def fake_write(self, _fd: int, data: bytes) -> int:
         payload = data[5:-2]
+        self.assertEqual(data, packet(0x10, 0x13, payload))
         self.sent.append((self.now - self.start, payload))
+        self.on_sent(payload)
+        register = payload[1:3].hex()
         if payload[0] == 0x20:
-            register = payload[1:].hex()
-            if register == self.unreadable:
-                return len(data)
             answer = reading(0x13, register, self.registers[register])
         else:
-            for offset in (1, 8):
-                (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
-                self.registers[payload[offset : offset + 2].hex()] = value
+            if register not in self.ignored_writes:
+                self.apply_write(payload)
             answer = packet(0x13, 0x10, b"\x41" + payload[8:10] + payload[1:3])
+        if self.lost_replies.get(register, 0) > 0:
+            self.lost_replies[register] -= 1
+            return len(data)
         self.events.append((self.now + 0.01, answer))
         return len(data)
+
+    def apply_write(self, payload: bytes) -> None:
+        for offset in (1, 8):
+            (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
+            self.registers[payload[offset : offset + 2].hex()] = value
+        if payload[1:3].hex() == "0e50":
+            # The B160E75RS resets MED by itself after a MAX write.
+            for low, medium, high in (("0a50", "0622", "0e50"), ("0b50", "0822", "0f50")):
+                self.registers[medium] = self.registers[low] + 0.4 * (self.registers[high] - self.registers[low])
 
     def run_loop(self, seconds: float, *, poll_interval: int = 0, writable: bool = True) -> None:
         self.end = self.start + seconds
@@ -599,97 +328,201 @@ class BridgeLoopTest(unittest.TestCase):
     def target_writes(self) -> list[bytes]:
         return [payload for _, payload in self.sent if payload[0] == 0x40]
 
-    def test_target_commands_do_not_hold_back_measurements(self) -> None:
-        def command(second: int) -> Callable[[], None]:
-            return lambda: self.commands.update({monitor.Register.MED_EXHAUST_TARGET: 50.0 + second % 2})
+    def published(self, name: str) -> list[str]:
+        return [payload for topic, payload in self.client.published if topic.endswith(f"/{name}")]
 
-        self.actions = [(float(second), command(second)) for second in range(3, 200)]
+    def reported_target(self, key: str) -> object:
+        """Return the value that Home Assistant shows for a target."""
+        return msgspec.json.decode(self.published(key)[-1], type=dict[str, object])["value"]
+
+    def command(self, **targets: str) -> Callable[[], None]:
+        def send() -> None:
+            device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
+            for key, payload in targets.items():
+                register, cfm = monitor.parse_target_command(
+                    device, monitor.TargetSettings(35, 106), f"erv/attic/set_target/{key}", payload.encode()
+                )
+                self.commands[register] = cfm
+
+        return send
+
+    def go_offline(self) -> None:
+        self.client.online = False
+
+    def go_online(self) -> None:
+        self.client.online = True
+        self.connected.set()
+
+    def test_med_change_matches_touchscreen_write_and_is_reported(self) -> None:
+        for lost_acknowledgement in (0, 1):
+            with self.subTest(lost_acknowledgement=lost_acknowledgement):
+                self.setUp()
+                self.registers.update({"0622": 63.4, "0822": 63.4})
+                self.on_sent = lambda payload, lost=lost_acknowledgement: (
+                    self.lost_replies.update({"0622": lost}) if payload[0] == 0x40 else None
+                )
+                self.actions = [(3.0, self.command(med_supply_target="70", med_exhaust_target="55"))]
+                self.run_loop(10)
+                self.assertEqual(self.target_writes(), [MED_WRITE])
+                self.assertEqual(
+                    [self.reported_target(key) for key in monitor.TARGET_BY_KEY], [35, 35, 70, 55, 106, 106]
+                )
+                self.assertEqual(self.published("probe_status")[-1], "Targets confirmed")
+
+    def test_max_change_keeps_med(self) -> None:
+        def block_handoffs_before_write(_payload: bytes) -> None:
+            if len(self.sent) == len(monitor.TARGETS):
+                self.no_handoff_until = self.now + monitor.REFRESH_TIMEOUT
+
+        for on_sent in (self.on_sent, block_handoffs_before_write):
+            with self.subTest(on_sent=on_sent):
+                self.setUp()
+                self.on_sent = on_sent
+                self.actions = [(3.0, self.command(max_exhaust_target="90"))]
+                self.run_loop(20)
+                self.assertEqual([self.registers[key] for key in ("0622", "0822", "0e50", "0f50")], [70, 55, 106, 90])
+                self.assertEqual(self.reported_target("med_exhaust_target"), 55)
+                self.assertEqual(self.published("probe_status")[-1], "Targets confirmed")
+
+    def test_unsafe_changes_are_not_written(self) -> None:
+        scenarios: tuple[tuple[str, dict[str, str], dict[str, float], dict[str, int]], ...] = (
+            ("MIN above MED", {"min_supply_target": "80"}, {}, {}),
+            ("current value not readable", {"med_exhaust_target": "60"}, {}, {"0f50": ALWAYS}),
+            ("other side outside limits", {"med_supply_target": "80"}, {"0b50": 30, "0822": 32}, {}),
+            ("already set", {"max_supply_target": "106"}, {}, {}),
+        )
+        for name, targets, registers, lost_replies in scenarios:
+            with self.subTest(name):
+                self.setUp()
+                self.registers.update(registers)
+                self.lost_replies = lost_replies
+                self.actions = [(3.0, self.command(**targets))]
+                self.run_loop(10)
+                self.assertGreaterEqual(len(self.sent), len(monitor.TARGETS))
+                self.assertEqual(self.target_writes(), [])
+        for payload in ("34", "107", "nan", ""):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                self.command(med_exhaust_target=payload)()
+        with self.assertRaises(ValueError):
+            self.command(power_draw="55")()
+
+    def test_failed_med_restore_is_reported_and_not_repeated(self) -> None:
+        self.ignored_writes = {"0622"}
+        self.actions = [(3.0, self.command(max_exhaust_target="90"))]
+        self.run_loop(100)
+        self.assertEqual(len(self.target_writes()), 2)
+        self.assertAlmostEqual(float(str(self.reported_target("med_exhaust_target"))), 57)
+        self.assertIn("MED may be reset", self.published("probe_status")[-1])
+
+    def test_unconfirmed_target_is_not_reported_until_it_is_read_again(self) -> None:
+        def lose_read_back(payload: bytes) -> None:
+            if payload[0] == 0x40:
+                self.lost_replies = {"0822": 2}
+
+        reports_before_reread: list[str] = []
+        self.on_sent = lose_read_back
+        # The first scheduled read, at 30 seconds, must not stand in for the read after the write.
+        self.actions = [
+            (40.0, self.command(med_exhaust_target="60")),
+            (50.0, lambda: reports_before_reread.extend(self.published("med_exhaust_target"))),
+        ]
+        self.run_loop(85)
+        self.assertEqual([msgspec.json.decode(report)["value"] for report in reports_before_reread], [55])
+        self.assertEqual(self.reported_target("med_exhaust_target"), 60)
+
+    def test_write_that_would_start_late_is_dropped(self) -> None:
+        self.oversleep = 0.0015
+        self.actions = [(3.0, self.command(med_exhaust_target="60"))]
+        self.run_loop(25)
+        self.assertEqual(self.target_writes(), [])
+        self.assertEqual([self.reported_target(key) for key in monitor.TARGET_BY_KEY], [35, 35, 70, 55, 106, 106])
+        self.assertEqual(self.published("probe_status")[-1], "No eligible handoff for a target write")
+
+    def test_bridge_stops_transmitting_when_the_touchscreen_does_not_recover(self) -> None:
+        def silence_touchscreen(payload: bytes) -> None:
+            if payload[0] == 0x40:
+                self.silent_until = self.now + 20
+
+        self.on_sent = silence_touchscreen
+        self.actions = [(3.0, self.command(max_exhaust_target="90")), (60.0, self.command(max_exhaust_target="91"))]
+        self.run_loop(200, poll_interval=60)
+        self.assertEqual(self.sent[-1][1], self.target_writes()[0])
+        self.assertEqual(self.published("probe_status")[-1], "Locked: touchscreen did not recover; MED may be reset")
+
+    def test_poll_retries_one_missed_reading_and_publishes_the_rest(self) -> None:
+        for lost, exhaust_speed in ((1, ["2100"]), (2, [])):
+            with self.subTest(lost=lost):
+                self.setUp()
+                self.lost_replies = {monitor.Register.EXHAUST_FAN_SPEED: lost}
+                self.run_loop(80, poll_interval=60, writable=False)
+                self.assertEqual(
+                    [float(value) for value in self.published("exhaust_fan_speed")], [float(v) for v in exhaust_speed]
+                )
+                self.assertEqual([float(value) for value in self.published("power_draw")], [45])
+
+    def test_target_commands_do_not_hold_back_measurements(self) -> None:
+        self.actions = [
+            (float(second), self.command(med_exhaust_target=str(50 + second % 2))) for second in range(3, 200)
+        ]
         self.run_loop(200, poll_interval=60)
         polls = self.times_read(monitor.Register.POWER)
         self.assertGreaterEqual(len(polls), 3)
         self.assertLess(max(after - before for before, after in zip(polls, polls[1:], strict=False)), 75)
 
-    def test_button_press_during_a_target_request_is_kept(self) -> None:
-        self.actions = [
-            (3.0, lambda: self.commands.update({monitor.Register.MED_EXHAUST_TARGET: 50.0})),
-            (3.3, lambda: self.requests.put(True)),
-        ]
-        self.run_loop(15)
-        self.assertEqual(len(self.times_read(monitor.Register.POWER)), 1)
-        self.assertEqual(len(self.target_writes()), 1)
-
-    def test_touchscreen_change_discards_waiting_commands_and_is_read_soon(self) -> None:
+    def test_touchscreen_change_wins_over_home_assistant(self) -> None:
         def touchscreen_write() -> None:
-            self.registers.update({"0622": 70, "0822": 55})
+            self.apply_write(MED_WRITE)
             self.events.append((self.now, packet(0x10, 0x12, MED_WRITE)))
 
+        for writable in (True, False):
+            with self.subTest(writable=writable):
+                self.setUp()
+                if writable:
+                    self.actions = [
+                        (3.0, self.command(med_exhaust_target="59")),
+                        (3.2, self.command(max_exhaust_target="90")),
+                    ]
+                self.actions.append((3.3, touchscreen_write))
+                self.run_loop(45, writable=writable)
+                self.assertEqual(self.target_writes(), [])
+                if writable:
+                    self.assertEqual(self.reported_target("med_exhaust_target"), 55)
+                else:
+                    self.assertEqual(self.sent, [])
+
+    def test_mqtt_outage_does_not_lose_results_or_apply_old_commands(self) -> None:
         self.actions = [
-            (3.0, lambda: self.commands.update({monitor.Register.MED_EXHAUST_TARGET: 59.0})),
-            (3.2, lambda: self.commands.update({monitor.Register.MAX_EXHAUST_TARGET: 90.0})),
-            (3.3, touchscreen_write),
-        ]
-        self.run_loop(45)
-        self.assertEqual(self.target_writes(), [])
-        self.assertTrue(any(3.3 < when < 40 for when in self.times_read(monitor.Register.MAX_EXHAUST_TARGET)))
-
-    def test_touchscreen_change_does_not_start_target_reads_when_not_writable(self) -> None:
-        self.actions = [(3.0, lambda: self.events.append((self.now, packet(0x10, 0x12, MED_WRITE))))]
-        self.run_loop(700, writable=False)
-        self.assertEqual(self.sent, [])
-
-    def test_value_confirmed_while_mqtt_is_down_is_published_after_reconnect(self) -> None:
-        def go_offline() -> None:
-            self.client.online = False
-
-        def go_online() -> None:
-            self.client.online = True
-            self.connected.set()
-
-        self.actions = [
-            (3.0, lambda: self.commands.update({monitor.Register.MED_EXHAUST_TARGET: 59.0})),
-            (3.2, go_offline),
-            (10.0, go_online),
-        ]
-        self.run_loop(50)
-        self.assertEqual(self.registers["0822"], 59)
-        values = [payload for topic, payload in self.client.published if topic.endswith("/med_exhaust_target")]
-        self.assertIn('"value": 59.0', values[-1])
-
-    def test_targets_are_read_every_ten_minutes(self) -> None:
-        self.run_loop(1300)
-        self.assertEqual(len(self.times_read(monitor.Register.MAX_EXHAUST_TARGET)), 3)
-
-    def test_slow_publish_does_not_move_the_handoff_window(self) -> None:
-        def slow_publish() -> None:
-            self.now += 0.005
-
-        self.client.on_publish_call = slow_publish
-        self.run_loop(120, poll_interval=60)
-        self.assertGreater(len(self.sent), 5)
-        for when, _ in self.sent:
-            age = when - max(handoff for handoff in self.handoffs if handoff <= when)
-            self.assertLessEqual(age, monitor.HANDOFF_MAX_AGE + 0.0001)
-
-    def test_disconnect_discards_waiting_command_and_keeps_button_press(self) -> None:
-        def go_offline() -> None:
-            self.client.online = False
-
-        def go_online() -> None:
-            self.client.online = True
-            self.connected.set()
-
-        self.actions = [
-            (3.0, lambda: self.commands.update({monitor.Register.MED_EXHAUST_TARGET: 59.0})),
-            (3.2, lambda: self.commands.update({monitor.Register.MAX_EXHAUST_TARGET: 90.0})),
+            (3.0, self.command(med_exhaust_target="59")),
+            (3.2, self.command(max_exhaust_target="90")),
             (3.2, lambda: self.requests.put(True)),
-            (3.3, go_offline),
-            (20.0, go_online),
+            (3.3, self.go_offline),
+            (20.0, self.go_online),
         ]
         self.run_loop(60)
         self.assertEqual((self.registers["0822"], self.registers["0f50"]), (59, 106))
+        self.assertEqual(self.reported_target("med_exhaust_target"), 59)
         self.assertEqual(len(self.times_read(monitor.Register.POWER)), 1)
 
-    def test_unreadable_register_does_not_speed_up_target_reads(self) -> None:
-        self.unreadable = "0f50"
-        self.run_loop(620)
-        self.assertEqual(len(self.times_read(monitor.Register.MIN_SUPPLY_TARGET)), 1)
+    def test_requests_stay_inside_the_handoff_window(self) -> None:
+        def slow_publish() -> None:
+            self.now += 0.005
+
+        for oversleep in (0.0, 0.0015):
+            with self.subTest(oversleep=oversleep):
+                self.setUp()
+                self.oversleep = oversleep
+                self.client.on_publish_call = slow_publish
+                self.actions = [(3.0, self.command(med_exhaust_target="60"))]
+                self.run_loop(120, poll_interval=60)
+                self.assertGreater(len(self.sent), 5)
+                for when, payload in self.sent:
+                    age = when - max(handoff for handoff in self.handoffs if handoff <= when)
+                    self.assertLessEqual(age, 0.0061 if payload[0] == 0x40 else 0.0081)
+
+    def test_targets_are_read_every_ten_minutes(self) -> None:
+        for lost_replies in ({}, {"0f50": ALWAYS}):
+            with self.subTest(lost_replies=lost_replies):
+                self.setUp()
+                self.lost_replies = dict(lost_replies)
+                self.run_loop(1300)
+                self.assertEqual(len(self.times_read(monitor.Register.MIN_SUPPLY_TARGET)), 3)
