@@ -16,8 +16,10 @@ port = "/dev/ttyUSB0"
 enabled = false
 interval_seconds = 0
 
-# Optional. Add this table to change the airflow targets from Home Assistant.
-# Use the airflow range of your ERV. Requires polling.enabled = true.
+# Optional. Add this table to set the airflow targets from Home Assistant.
+# Home Assistant gets a supply and an exhaust control for each mode: MIN, MED, and MAX.
+# These two limits apply to all of them. Use the airflow range of your ERV.
+# Requires polling.enabled = true.
 # [writable_targets]
-# min_cfm = 35
-# max_cfm = 106
+# lowest_cfm = 35
+# highest_cfm = 106

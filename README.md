@@ -50,9 +50,9 @@ If the bridge reports a recovery lock, it stops transmitting until it restarts. 
 
 ## Experimental airflow targets
 
-Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `min_cfm` and `max_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls for the MIN, MED, and MAX supply and exhaust targets. They replace the read-only target sensors. Remove the table to go back to the sensors.
+Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `lowest_cfm` and `highest_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls: supply and exhaust for each mode, MIN, MED, and MAX. The two limits apply to all six. They replace the read-only target sensors. Remove the table to go back to the sensors.
 
-Each request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads the values back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
+Each request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads all six targets back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
 
 On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. This also happens without the touchscreen writing anything. The bridge writes MED again after each MIN or MAX change. If the bus fails between the two writes, MED can stay at the reset value, and the status says `MED may be reset`.
 

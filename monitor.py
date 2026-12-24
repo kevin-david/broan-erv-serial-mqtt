@@ -57,9 +57,17 @@ class DeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     def status_topic(self) -> str:
         return f"{self.topic}/probe_status"
 
-    @property
-    def target_topic(self) -> str:
-        return f"{self.topic}/set_target"
+    def reading_topic(self, key: str) -> str:
+        return f"{self.topic}/{key}"
+
+    def last_reported_topic(self, key: str) -> str:
+        return f"{self.topic}/last_reported/{key}"
+
+    def target_topic(self, key: str) -> str:
+        return f"{self.topic}/set_target/{key}"
+
+    def discovery_topic(self, component: str, key: str) -> str:
+        return f"homeassistant/{component}/{self.id}/{key}/config"
 
 
 class MqttSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -78,8 +86,10 @@ class PollingSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class TargetSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    min_cfm: float
-    max_cfm: float
+    """The limits for every target. Home Assistant sets the target of each mode."""
+
+    lowest_cfm: int
+    highest_cfm: int
 
 
 class Settings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -209,6 +219,8 @@ FIELDS: dict[Register, RegisterField] = {
     Register.UPTIME: RegisterField("Uptime", "uptime", "s", 90),
     Register.WARNING: RegisterField("Warning code", "warning_code", None, 60),
 }
+# Home Assistant sends this when someone presses the refresh button.
+REFRESH_PAYLOAD = "PRESS"
 PROBE_ORDER = (Register.SUPPLY_AIRFLOW, Register.EXHAUST_AIRFLOW, *FAN_SPEED, Register.POWER)
 # The touchscreen writes supply and exhaust together, in this order.
 MED_TARGETS = (Register.MED_SUPPLY_TARGET, Register.MED_EXHAUST_TARGET)
@@ -233,7 +245,7 @@ def publish_target(client: mqtt.Client, device: DeviceSettings, key: str, value:
             "timestamp_source": "Serial observation",
         }
     )
-    return client.publish(f"{device.topic}/last_reported/{key}", payload, qos=1, retain=True)
+    return client.publish(device.last_reported_topic(key), payload, qos=1, retain=True)
 
 
 def publish_discovery(
@@ -256,7 +268,7 @@ def publish_discovery(
     }
     for register, field in FIELDS.items():
         name, key, unit, expiry = field.name, field.key, field.unit, field.expiry
-        config_topic = f"homeassistant/sensor/{device.id}/{key}/config"
+        config_topic = device.discovery_topic("sensor", key)
         if limits is not None and register in TARGETS:
             # The number control shows the same reported value.
             client.publish(config_topic, b"", qos=1, retain=True)
@@ -267,7 +279,7 @@ def publish_discovery(
             "device": device_info,
         }
         if expiry is None:
-            topic = f"{device.topic}/last_reported/{key}"
+            topic = device.last_reported_topic(key)
             config.update(
                 state_topic=topic,
                 value_template="{{ value_json.value }}",
@@ -278,7 +290,7 @@ def publish_discovery(
             if poll_interval and register in PROBE_ORDER:
                 expiry = poll_interval + POLL_EXPIRY_GRACE_SECONDS
             config.update(
-                state_topic=f"{device.topic}/{key}", availability_topic=device.availability_topic, expire_after=expiry
+                state_topic=device.reading_topic(key), availability_topic=device.availability_topic, expire_after=expiry
             )
         if unit is not None:
             config.update(unit_of_measurement=unit, state_class="measurement")
@@ -311,7 +323,7 @@ def publish_discovery(
             config.update(entity_category="diagnostic", icon="mdi:alert-outline")
         client.publish(config_topic, json.dumps(config), qos=1, retain=True)
     for key, register in TARGET_BY_KEY.items():
-        topic = f"homeassistant/number/{device.id}/{key}/config"
+        topic = device.discovery_topic("number", key)
         if limits is None:
             client.publish(topic, b"", qos=1, retain=True)
             continue
@@ -320,15 +332,15 @@ def publish_discovery(
             "unique_id": f"{device.id}_{key}_control",
             "device": device_info,
             "availability_topic": device.availability_topic,
-            "state_topic": f"{device.topic}/last_reported/{key}",
+            "state_topic": device.last_reported_topic(key),
             "value_template": "{{ value_json.value }}",
-            "json_attributes_topic": f"{device.topic}/last_reported/{key}",
+            "json_attributes_topic": device.last_reported_topic(key),
             "json_attributes_template": TARGET_ATTRIBUTES,
-            "command_topic": f"{device.target_topic}/{key}",
+            "command_topic": device.target_topic(key),
             "retain": False,
             "qos": 0,
-            "min": limits.min_cfm,
-            "max": limits.max_cfm,
+            "min": limits.lowest_cfm,
+            "max": limits.highest_cfm,
             "step": 1,
             "mode": "box",
             "device_class": "volume_flow_rate",
@@ -337,9 +349,9 @@ def publish_discovery(
         }
         client.publish(topic, json.dumps(number), qos=1, retain=True)
     if limits is not None:
-        client.subscribe(f"{device.target_topic}/+", qos=0)
-    button_config_topic = f"homeassistant/button/{device.id}/refresh_airflow/config"
-    status_config_topic = f"homeassistant/sensor/{device.id}/probe_status/config"
+        client.subscribe([(device.target_topic(key), 0) for key in TARGET_BY_KEY])
+    button_config_topic = device.discovery_topic("button", "refresh_airflow")
+    status_config_topic = device.discovery_topic("sensor", "probe_status")
     if not probes_enabled:
         client.publish(button_config_topic, b"", qos=1, retain=True)
         client.publish(status_config_topic, b"", qos=1, retain=True)
@@ -351,6 +363,7 @@ def publish_discovery(
         "unique_id": f"{device.id}_refresh_airflow",
         "icon": "mdi:refresh",
         "command_topic": device.refresh_topic,
+        "payload_press": REFRESH_PAYLOAD,
         "retain": False,
         "qos": 0,
     }
@@ -441,52 +454,58 @@ def decode_readings(frame: bytes) -> FrameReadings:
     return decoded if cursor == len(frame) - TRAILER_SIZE else FrameReadings()
 
 
-def parse_target_command(
-    device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes
-) -> tuple[Register, float]:
-    register = TARGET_BY_KEY.get(topic.removeprefix(f"{device.target_topic}/"))
+class TargetCommand(msgspec.Struct, frozen=True):
+    register: Register
+    cfm: int
+
+
+class TargetPlan(msgspec.Struct, frozen=True):
+    writes: list[bytes]
+    # The ERV must report these values for all six targets after the writes.
+    expected: Measurements
+
+
+def parse_target_command(device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes) -> TargetCommand:
+    register = {device.target_topic(key): register for key, register in TARGET_BY_KEY.items()}.get(topic)
     if register is None:
         raise ValueError(f"unknown target {topic}")
-    cfm = round(float(payload), 1)
+    cfm = int(payload)
     check_target_limits(limits, register, cfm)
-    return register, cfm
+    return TargetCommand(register, cfm)
 
 
 def check_target_limits(limits: TargetSettings, register: Register, cfm: float) -> None:
-    if not limits.min_cfm <= cfm <= limits.max_cfm:
-        raise ValueError(f"{FIELDS[register].name} {cfm} is outside {limits.min_cfm}-{limits.max_cfm} CFM")
+    if not limits.lowest_cfm <= cfm <= limits.highest_cfm:
+        raise ValueError(f"{FIELDS[register].name} {cfm} is outside {limits.lowest_cfm}-{limits.highest_cfm} CFM")
 
 
-def plan_target_writes(
-    limits: TargetSettings, current: Measurements, changes: Measurements
-) -> tuple[list[bytes], Measurements]:
-    """Return the writes for one changed level and the values the ERV must report afterward."""
+def plan_target_change(limits: TargetSettings, current: Measurements, changes: Measurements) -> TargetPlan:
+    """Plan the writes for one changed level."""
     desired = {register: float(value) for register, value in (current | changes).items()}
     for side in zip(*TARGET_PAIRS, strict=True):
         low, medium, high = (desired[register] for register in side)
         if not low <= medium <= high:
             raise ValueError("keep MIN <= MED <= MAX")
     pairs = [pair for pair in TARGET_PAIRS if any(desired[register] != current[register] for register in pair)]
-    # The ERV resets MED to 40% of the way from MIN to MAX when MAX is written.
-    # Write MED again after a MIN or MAX change.
+    # On the B160E75RS, a MAX write resets MED to 40% of the way from MIN to MAX.
+    # It does not change MIN or the other MAX side. The effect of a MIN write is not
+    # known, so write MED again after either one.
     if pairs and MED_TARGETS not in pairs:
         pairs.append(MED_TARGETS)
-    expected: Measurements = {}
     writes: list[bytes] = []
     for pair in pairs:
         payload = bytes((Command.WRITE,))
         for register in pair:
             check_target_limits(limits, register, desired[register])
             payload += bytes.fromhex(register) + bytes((SCALAR_SIZE,)) + struct.pack("<f", desired[register])
-            expected[register] = desired[register]
         writes.append(payload)
-    return writes, expected
+    return TargetPlan(writes, {**desired})
 
 
 class MeasurementRefresh:
     """One request at a time, with a fresh touchscreen handoff for each one."""
 
-    def __init__(self, commands: dict[Register, float], limits: TargetSettings | None) -> None:
+    def __init__(self, commands: dict[Register, int], limits: TargetSettings | None) -> None:
         # The MQTT thread adds commands. Only the serial loop removes them.
         self.commands = commands
         self.limits = limits
@@ -501,7 +520,6 @@ class MeasurementRefresh:
         self.answered = False
         self.for_targets = False
         self.changes: Measurements = {}
-        self.current: Measurements = {}
         self.medium_at_risk = False
         self.writes: list[bytes] = []
         self.expected: Measurements = {}
@@ -523,7 +541,6 @@ class MeasurementRefresh:
         self.sample.clear()
         self.changes = {}
         self.medium_at_risk = False
-        self.current = {}
         self.expected = {}
         self.for_targets = False
         self.cancel_reason = None
@@ -596,13 +613,6 @@ class MeasurementRefresh:
                 status = "Targets confirmed"
             if all(sample.get(register) == self.expected[register] for register in MED_TARGETS):
                 self.medium_at_risk = False
-            # The first read is still current for levels that this request did not write.
-            write_sent = len(self.writes) * len(MED_TARGETS) < len(self.expected)
-            sample |= {
-                register: value
-                for register, value in self.current.items()
-                if not write_sent or register not in self.expected
-            }
             self.schedule_target_read(now)
         elif len(sample) != len(TARGETS):
             status = "Targets not changed; current values incomplete" if self.changes else "Targets partly read"
@@ -610,13 +620,14 @@ class MeasurementRefresh:
             status = "Targets read"
         else:
             try:
-                writes, expected = plan_target_writes(self.limits, sample, self.changes)
+                plan = plan_target_change(self.limits, sample, self.changes)
             except ValueError as error:
                 status = f"Targets not changed; {error}"
             else:
-                if writes:
-                    self.current, self.writes, self.expected = sample, writes, expected
-                    self.start_reads(expected, now)
+                if plan.writes:
+                    self.writes, self.expected = plan.writes, plan.expected
+                    # Read all targets back, to find a reset of one that was not written.
+                    self.start_reads(TARGETS, now)
                     return
                 status = "Targets already set"
         if len(sample) == len(TARGETS):
@@ -796,8 +807,8 @@ def main() -> None:
     limits = settings.writable_targets
     if limits is not None and not probes_enabled:
         parser.error("writable_targets requires polling.enabled")
-    if limits is not None and not 0 < limits.min_cfm < limits.max_cfm < MAX_SCALAR:
-        parser.error(f"writable_targets needs 0 < min_cfm < max_cfm < {MAX_SCALAR}")
+    if limits is not None and not 0 < limits.lowest_cfm < limits.highest_cfm < MAX_SCALAR:
+        parser.error(f"writable_targets needs 0 < lowest_cfm < highest_cfm < {MAX_SCALAR}")
     try:
         broker = urlparse(settings.mqtt.url)
         host = broker.hostname
@@ -819,7 +830,7 @@ def main() -> None:
         client.tls_set()
     client.will_set(device.availability_topic, "offline", qos=1, retain=True)
     requests: queue.Queue[bool] = queue.Queue(maxsize=1)
-    commands: dict[Register, float] = {}
+    commands: dict[Register, int] = {}
     connected = threading.Event()
 
     def on_connect(
@@ -837,16 +848,16 @@ def main() -> None:
         if message.retain:
             return
         if message.topic == device.refresh_topic:
-            if message.payload == b"PRESS":
+            if message.payload == REFRESH_PAYLOAD.encode():
                 with suppress(queue.Full):
                     requests.put_nowait(True)
         elif limits is not None:
             try:
-                register, cfm = parse_target_command(device, limits, message.topic, message.payload)
+                command = parse_target_command(device, limits, message.topic, message.payload)
             except ValueError as error:
                 print(f"Airflow target command rejected: {error}", file=sys.stderr, flush=True)
             else:
-                commands[register] = cfm
+                commands[command.register] = command.cfm
 
     if probes_enabled:
         client.on_message = on_message
@@ -877,7 +888,7 @@ def run_bridge(
     poll_interval: int,
     requests: queue.Queue[bool],
     connected: threading.Event,
-    commands: dict[Register, float],
+    commands: dict[Register, int],
     limits: TargetSettings | None,
 ) -> None:
     buffer = bytearray()
@@ -926,7 +937,7 @@ def run_bridge(
                 if register in TARGETS:
                     published = publish_target(client, device, key, value)
                 else:
-                    published = client.publish(f"{device.topic}/{key}", str(value))
+                    published = client.publish(device.reading_topic(key), str(value))
                 if published.rc == mqtt.MQTT_ERR_SUCCESS:
                     last_publish[register] = PublishedReading(now, value)
         if (
@@ -980,7 +991,7 @@ def run_bridge(
                         register in MODE_OPTIONS or register is Register.WARNING
                     ) and value != previous_value
                     if (now - previous_time >= TELEMETRY_INTERVAL or changed_status) and client.publish(
-                        f"{device.topic}/{key}", str(value)
+                        device.reading_topic(key), str(value)
                     ).rc == mqtt.MQTT_ERR_SUCCESS:
                         last_publish[register] = PublishedReading(now, value)
 

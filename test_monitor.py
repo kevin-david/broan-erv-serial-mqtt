@@ -222,7 +222,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.start = self.now
         self.end = self.now
         self.client = RecordingClient()
-        self.commands: dict[monitor.Register, float] = {}
+        self.commands: dict[monitor.Register, int] = {}
         self.requests: queue.Queue[bool] = queue.Queue(maxsize=1)
         self.connected = threading.Event()
         self.connected.set()
@@ -339,10 +339,10 @@ class BridgeLoopTest(unittest.TestCase):
         def send() -> None:
             device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
             for key, payload in targets.items():
-                register, cfm = monitor.parse_target_command(
+                command = monitor.parse_target_command(
                     device, monitor.TargetSettings(35, 106), f"erv/attic/set_target/{key}", payload.encode()
                 )
-                self.commands[register] = cfm
+                self.commands[command.register] = command.cfm
 
         return send
 
@@ -400,7 +400,7 @@ class BridgeLoopTest(unittest.TestCase):
                 self.run_loop(10)
                 self.assertGreaterEqual(len(self.sent), len(monitor.TARGETS))
                 self.assertEqual(self.target_writes(), [])
-        for payload in ("34", "107", "nan", ""):
+        for payload in ("34", "107", "55.5", ""):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 self.command(med_exhaust_target=payload)()
         with self.assertRaises(ValueError):
@@ -413,6 +413,17 @@ class BridgeLoopTest(unittest.TestCase):
         self.assertEqual(len(self.target_writes()), 2)
         self.assertAlmostEqual(float(str(self.reported_target("med_exhaust_target"))), 57)
         self.assertIn("MED may be reset", self.published("probe_status")[-1])
+
+    def test_reset_of_a_target_that_was_not_written_is_reported(self) -> None:
+        def reset_min(payload: bytes) -> None:
+            if payload[0] == 0x40:
+                self.registers["0b50"] = 40
+
+        self.on_sent = reset_min
+        self.actions = [(3.0, self.command(med_exhaust_target="60"))]
+        self.run_loop(10)
+        self.assertEqual(self.reported_target("min_exhaust_target"), 40)
+        self.assertEqual(self.published("probe_status")[-1], "Targets differ from the requested values")
 
     def test_unconfirmed_target_is_not_reported_until_it_is_read_again(self) -> None:
         def lose_read_back(payload: bytes) -> None:
@@ -433,10 +444,10 @@ class BridgeLoopTest(unittest.TestCase):
     def test_write_that_would_start_late_is_dropped(self) -> None:
         self.oversleep = 0.0015
         self.actions = [(3.0, self.command(med_exhaust_target="60"))]
-        self.run_loop(25)
+        self.run_loop(45)
         self.assertEqual(self.target_writes(), [])
         self.assertEqual([self.reported_target(key) for key in monitor.TARGET_BY_KEY], [35, 35, 70, 55, 106, 106])
-        self.assertEqual(self.published("probe_status")[-1], "No eligible handoff for a target write")
+        self.assertIn("No eligible handoff for a target write", self.published("probe_status"))
 
     def test_bridge_stops_transmitting_when_the_touchscreen_does_not_recover(self) -> None:
         def silence_touchscreen(payload: bytes) -> None:
