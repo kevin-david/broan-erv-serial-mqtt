@@ -52,11 +52,13 @@ If the bridge reports a recovery lock, it stops transmitting until it restarts. 
 
 Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `min_cfm` and `max_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls for the MIN, MED, and MAX supply and exhaust targets. Remove the table to remove the controls.
 
-The bridge reads all six targets before each change. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, and skips a write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads both values back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
+Each request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads the values back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
 
-The bridge also reads the targets every 10 minutes and logs target changes made on the touchscreen. A touchscreen change cancels a request in progress.
+On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. This also happens without the touchscreen writing anything. The bridge writes MED again after each MIN or MAX change. If the bus fails between the two writes, MED can stay at the reset value, and the status says so.
 
-On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. The bridge writes MED again after a MIN or MAX change. MED and MAX writes work on that unit. MIN writes use the same format and are not confirmed on hardware. We do not know how the ERV stores the targets, so avoid automations that change them often.
+A target change on the touchscreen is logged and cancels requests that are waiting or in progress. The bridge reads the targets every 10 minutes. It reads them again within about 30 seconds after a touchscreen change, an unconfirmed write, or an MQTT reconnect.
+
+MED and MAX writes work on the tested unit. MIN writes use the same format and are not confirmed on hardware. We do not know how the ERV stores the targets, so avoid automations that change them often.
 
 ## Platform support
 
