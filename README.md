@@ -42,11 +42,23 @@ First confirm that receive-only capture works, if you have an applicable control
 
 Set `polling.enabled = true` in `settings.toml` and restart the bridge. The service account now needs read and write access to the port. Use the **Refresh airflow and RPM** button in Home Assistant. Leave `polling.interval_seconds = 0` for manual refresh only. To poll every five minutes, set it to `300`. Check that the touchscreen still works while the bridge polls.
 
-Each refresh reads supply airflow, exhaust airflow, both fan speeds, and ERV power. The bridge sends one request per touchscreen handoff. It waits for normal touchscreen traffic before sending another request. If it misses one reply and the touchscreen traffic resumes, the bridge keeps going and publishes the values it received. A missing value expires on its usual timer. Manual and scheduled refreshes share a 60-second cooldown after the last request.
+Each refresh reads supply airflow, exhaust airflow, both fan speeds, and ERV power. The bridge sends one request per touchscreen handoff and waits for normal touchscreen traffic before sending another request. It retries the first missed read once at the end of the refresh, within the same deadline, and publishes the values it received. A missing value expires on its usual timer. Manual and scheduled refreshes share a 60-second cooldown after the last request.
 
 Two of four four-register trials returned valid replies when the request started about 3 ms after the handoff acknowledgement. A five-register trial failed its checksum and contained bytes that matched a touchscreen request. The captures suggest that the touchscreen and ERV sometimes transmit at the same time, thus, we stick to single register reads in this configuration.
 
 If the bridge reports a recovery lock, it stops transmitting until it restarts. Stop the bridge and check the touchscreen before restarting it.
+
+## Experimental airflow targets
+
+Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `lowest_cfm` and `highest_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls: supply and exhaust for each mode, MIN, MED, and MAX. The two limits apply to all six. They replace the read-only target sensors. Remove the table to go back to the sensors.
+
+Each request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads all six targets back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
+
+On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. This also happens without the touchscreen writing anything. The bridge writes MED again after each MAX change. If the bus fails between the two writes, MED can stay at the reset value, and the status says `MED not verified`.
+
+A target change on the touchscreen is logged and cancels requests that are waiting or in progress. An MQTT disconnect discards waiting requests. The bridge reads the targets every 10 minutes. It reads them again within about 30 seconds after a touchscreen change, an unconfirmed write, or an MQTT reconnect.
+
+MIN, MED, and MAX writes work on the tested unit. The one MIN change that we checked, MIN supply 35 to 36, did not move the other five targets. MIN exhaust changes are not tested. The ERV can ignore a write without an error. In that case the old value stays, and the status says that the targets differ. We do not know how the ERV stores the targets, so avoid automations that change them often.
 
 ## Platform support
 
