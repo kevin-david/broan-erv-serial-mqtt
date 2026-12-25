@@ -387,6 +387,13 @@ class BridgeLoopTest(unittest.TestCase):
                 self.assertEqual(self.reported_target("med_exhaust_target"), 55)
                 self.assertEqual(self.published("probe_status")[-1], "Targets confirmed")
 
+    def test_min_change_writes_only_min(self) -> None:
+        self.actions = [(3.0, self.command(min_supply_target="36"))]
+        self.run_loop(10)
+        self.assertEqual(self.target_writes(), [bytes.fromhex("40 0a 50 04 00 00 10 42 0b 50 04 00 00 0c 42")])
+        self.assertEqual([self.reported_target(key) for key in monitor.TARGET_BY_KEY], [36, 35, 70, 55, 106, 106])
+        self.assertEqual(self.published("probe_status")[-1], "Targets confirmed")
+
     def test_unsafe_changes_are_not_written(self) -> None:
         scenarios: tuple[tuple[str, dict[str, str], dict[str, float], dict[str, int]], ...] = (
             ("MIN above MED", {"min_supply_target": "80"}, {}, {}),
@@ -418,11 +425,15 @@ class BridgeLoopTest(unittest.TestCase):
             return go_idle
 
         reads = len(monitor.TARGETS)
-        for request, writes in ((reads - 1, 0), (reads + 1, 2)):
-            with self.subTest(idle_at_request=request):
+        for target, cfm, request, writes in (
+            ("min_supply_target", "36", reads - 1, 0),
+            ("max_exhaust_target", "90", reads - 1, 0),
+            ("max_exhaust_target", "90", reads + 1, 2),
+        ):
+            with self.subTest(target=target, idle_at_request=request):
                 self.setUp()
                 self.on_sent = go_idle_at(request)
-                self.actions = [(3.0, self.command(max_exhaust_target="90"))]
+                self.actions = [(3.0, self.command(**{target: cfm}))]
                 self.run_loop(20)
                 self.assertEqual(len(self.target_writes()), writes)
                 self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))

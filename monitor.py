@@ -226,10 +226,11 @@ REFRESH_PAYLOAD = "PRESS"
 PROBE_ORDER = (Register.SUPPLY_AIRFLOW, Register.EXHAUST_AIRFLOW, *FAN_SPEED, Register.POWER)
 # The touchscreen writes supply and exhaust together, in this order.
 MED_TARGETS = (Register.MED_SUPPLY_TARGET, Register.MED_EXHAUST_TARGET)
+MAX_TARGETS = (Register.MAX_SUPPLY_TARGET, Register.MAX_EXHAUST_TARGET)
 TARGET_PAIRS = (
     (Register.MIN_SUPPLY_TARGET, Register.MIN_EXHAUST_TARGET),
     MED_TARGETS,
-    (Register.MAX_SUPPLY_TARGET, Register.MAX_EXHAUST_TARGET),
+    MAX_TARGETS,
 )
 TARGETS = tuple(register for pair in TARGET_PAIRS for register in pair)
 TARGET_BY_KEY = {FIELDS[register].key: register for register in TARGETS}
@@ -476,9 +477,8 @@ def plan_target_change(limits: TargetSettings, current: Measurements, changes: M
             raise ValueError("keep MIN <= MED <= MAX")
     pairs = [pair for pair in TARGET_PAIRS if any(desired[register] != current[register] for register in pair)]
     # On the B160E75RS, a MAX write resets MED to 40% of the way from MIN to MAX.
-    # It does not change MIN or the other MAX side. The effect of a MIN write is not
-    # known, so write MED again after either one.
-    if pairs and MED_TARGETS not in pairs:
+    # It does not change MIN or the other MAX side. A MIN write changes no other target.
+    if pairs == [MAX_TARGETS]:
         pairs.append(MED_TARGETS)
     writes: list[bytes] = []
     for pair in pairs:
@@ -731,8 +731,8 @@ class MeasurementRefresh:
                 return self.collect_sample()
             self.finish_refresh("No eligible handoff")
             return
-        # MED must be restored after a MIN or MAX write, even if the ERV is now idle.
-        restoring = len(self.writes) == 1 and self.changes.keys().isdisjoint(MED_TARGETS)
+        # MED must be restored after a MAX write, even if the ERV is now idle.
+        restoring = len(self.writes) == 1 and not self.changes.keys().isdisjoint(MAX_TARGETS)
         if (
             self.handoff is None
             or (self.writes and not restoring and self.mode not in RUNNING_MODES)
@@ -746,7 +746,7 @@ class MeasurementRefresh:
             return
         if self.writes:
             payload = self.writes[0]
-            # MED must get its own time after a MIN or MAX write resets it.
+            # MED must get its own time after a MAX write resets it.
             self.deadline = now + REFRESH_TIMEOUT
             self.status = "Writing airflow targets"
         else:

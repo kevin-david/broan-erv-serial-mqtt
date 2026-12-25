@@ -54,11 +54,11 @@ Get active reads working first. Then add a `[writable_targets]` table to `settin
 
 Each request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads all six targets back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
 
-On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. This also happens without the touchscreen writing anything. The bridge writes MED again after each MIN or MAX change. If the bus fails between the two writes, MED can stay at the reset value, and the status says `MED not verified`.
+On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. This also happens without the touchscreen writing anything. The bridge writes MED again after each MAX change. If the bus fails between the two writes, MED can stay at the reset value, and the status says `MED not verified`.
 
 A target change on the touchscreen is logged and cancels requests that are waiting or in progress. An MQTT disconnect discards waiting requests. The bridge reads the targets every 10 minutes. It reads them again within about 30 seconds after a touchscreen change, an unconfirmed write, or an MQTT reconnect.
 
-MED and MAX writes work on the tested unit. MIN writes use the same format and are not confirmed on hardware. We do not know how the ERV stores the targets, so avoid automations that change them often.
+MIN, MED, and MAX writes work on the tested unit. The one MIN change that we checked, MIN supply 35 to 36, did not move the other five targets. MIN exhaust changes are not tested. The ERV can ignore a write without an error. In that case the old value stays, and the status says that the targets differ. We do not know how the ERV stores the targets, so avoid automations that change them often.
 
 ## Platform support
 
