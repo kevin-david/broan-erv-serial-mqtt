@@ -736,12 +736,15 @@ class MeasurementRefresh:
         if (
             self.handoff is None
             or (self.writes and not restoring and self.mode not in RUNNING_MODES)
-            or not HANDOFF_MIN_AGE <= now - self.handoff <= (WRITE_HANDOFF_MAX_AGE if self.writes else HANDOFF_MAX_AGE)
             or now - self.mode_at > MODE_MAX_AGE
             or self.touch_reads < RECOVERY_EXCHANGES
             or self.touch_pending
             or buffer
             or select.select([fd], [], [], 0)[0]
+            # Check the time last, so that a delay in the checks above counts.
+            or not HANDOFF_MIN_AGE
+            <= time.monotonic() - self.handoff
+            <= (WRITE_HANDOFF_MAX_AGE if self.writes else HANDOFF_MAX_AGE)
         ):
             return
         if self.writes:
@@ -945,6 +948,7 @@ def run_bridge(
             raise RuntimeError("Serial adapter disconnected")
         # Time spent on MQTT below must count against the handoff window.
         now = time.monotonic()
+        stalled = stalled or now - last_wait > MAX_STALL
         buffer.extend(chunk)
         for frame in extract_frames(buffer):
             last_serial = now

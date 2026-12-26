@@ -56,7 +56,7 @@ Each request changes one level: MIN, MED, or MAX. The bridge first reads all six
 
 On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. This also happens without the touchscreen writing anything. The bridge writes MED again after each MAX change. If the bus fails between the two writes, MED can stay at the reset value, and the status says `MED not verified`.
 
-A target change on the touchscreen is logged and cancels requests that are waiting or in progress. An MQTT disconnect discards waiting requests. The bridge reads the targets every 10 minutes. It reads them again within about 30 seconds after a touchscreen change, an unconfirmed write, or an MQTT reconnect.
+A target change on the touchscreen is logged and cancels requests that are waiting or in progress. An MQTT disconnect discards waiting requests. Do not send commands with the MQTT retain flag. The bridge ignores a retained command that the broker replays, but it applies one that arrives while the bridge is connected. While the ERV runs, the bridge reads the targets every 10 minutes. It reads them again within about 30 seconds after a touchscreen change, an unconfirmed write, or an MQTT reconnect.
 
 MIN, MED, and MAX writes work on the tested unit. The one MIN change that we checked, MIN supply 35 to 36, did not move the other five targets. MIN exhaust changes are not tested. The ERV can ignore a write without an error. In that case the old value stays, and the status says that the targets differ. We do not know how the ERV stores the targets, so avoid automations that change them often.
 

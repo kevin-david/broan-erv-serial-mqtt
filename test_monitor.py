@@ -240,7 +240,16 @@ class BridgeLoopTest(unittest.TestCase):
         self.on_sent: Callable[[bytes], None] = lambda _payload: None
         self.silent_until = self.no_handoff_until = 0.0
         self.oversleep = 0.0
+        self.slow_call = ""
+        self.calls = 0
         self.mode = 4
+
+    def spend_time(self, call: str) -> None:
+        """Delay every fourth call of one kind."""
+        if call == self.slow_call:
+            self.calls += 1
+            if self.calls % 4 == 0:
+                self.now += 0.004
 
     def add_cycle(self) -> None:
         if self.next_cycle < self.silent_until:
@@ -275,9 +284,12 @@ class BridgeLoopTest(unittest.TestCase):
         # A real clock always moves between calls.
         # Only a real wait can wake up late.
         self.now += timeout + self.oversleep if timeout else 0.0001
+        if not timeout:
+            self.spend_time("bus check")
         return [], [], []
 
     def fake_read(self, _fd: int, _size: int) -> bytes:
+        self.spend_time("read")
         ready = [data for when, data in self.events if when <= self.now]
         self.events = [event for event in self.events if event[0] > self.now]
         return b"".join(ready)
@@ -556,10 +568,17 @@ class BridgeLoopTest(unittest.TestCase):
         def stall() -> None:
             self.now += publish_time
 
-        for publish_time, oversleep in ((0.005, 0.0), (0.005, 0.0015), (0.024, 0.0)):
-            with self.subTest(publish_time=publish_time, oversleep=oversleep):
+        for publish_time, oversleep, slow_call in (
+            (0.005, 0.0, ""),
+            (0.005, 0.0015, ""),
+            (0.024, 0.0, ""),
+            (0.0, 0.0, "read"),
+            (0.0, 0.0, "bus check"),
+        ):
+            with self.subTest(publish_time=publish_time, oversleep=oversleep, slow_call=slow_call):
                 self.setUp()
                 self.oversleep = oversleep
+                self.slow_call = slow_call
                 self.client.on_publish_call = stall
                 # Uneven times put the stalls at different points of the bus cycle.
                 self.actions = [
