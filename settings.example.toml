@@ -18,7 +18,8 @@ interval_seconds = 0
 
 # Optional. Add this table to set the airflow targets from Home Assistant.
 # Home Assistant gets a supply and an exhaust control for each mode: MIN, MED, and MAX.
-# These two limits apply to all of them. Use the airflow range of your ERV.
+# It also gets a mode select: MIN, MED, or MAX.
+# These two limits apply to all airflow controls. Use the airflow range of your ERV.
 # Requires polling.enabled = true.
 # [writable_targets]
 # lowest_cfm = 35
