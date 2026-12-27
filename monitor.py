@@ -349,19 +349,17 @@ def publish_discovery(
         client.publish(device.discovery_topic("sensor", key), json.dumps(config), qos=1, retain=True)
     if limits is not None:
         client.subscribe([(device.target_topic(key), 0) for key in TARGET_BY_KEY] + [(device.mode_topic, 0)])
+    common = {"device": device_info, "availability_topic": device.availability_topic}
     mode = {
+        **common,
         "name": "Mode",
         "unique_id": f"{device.id}_mode_control",
-        "device": device_info,
-        "availability_topic": device.availability_topic,
         "state_topic": device.reading_topic(FIELDS[Register.BASE_MODE].key),
         # Home Assistant shows "None" as unknown, for example in standby.
         "value_template": f"{{{{ value if value in {list(MODE_CODES)} else 'None' }}}}",
         "command_topic": device.mode_topic,
         "options": list(MODE_CODES),
         "icon": "mdi:fan",
-        "retain": False,
-        "qos": 0,
     }
     mode_config = b"" if limits is None else json.dumps(mode)
     client.publish(device.discovery_topic("select", "mode"), mode_config, qos=1, retain=True)
@@ -371,7 +369,6 @@ def publish_discovery(
         client.publish(button_config_topic, b"", qos=1, retain=True)
         client.publish(status_config_topic, b"", qos=1, retain=True)
         return
-    common = {"device": device_info, "availability_topic": device.availability_topic}
     button = {
         **common,
         "name": "Refresh airflow and RPM",
@@ -548,7 +545,7 @@ class MeasurementRefresh:
         self.status: str | RefreshStatus = RefreshStatus.READY
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
-        if any(self.sample.get(register) != self.expected.get(register) for register in MED_TARGETS if self.expected):
+        if any(self.sample.get(register) != self.expected[register] for register in MED_TARGETS if self.expected):
             status = f"{status}; MED not verified"
         if self.for_targets:
             print(f"ERV settings: {status}", flush=True)
@@ -590,10 +587,7 @@ class MeasurementRefresh:
             self.next_target_read = min(self.next_target_read, now + TARGET_REREAD_DELAY)
 
     def request_targets(self, now: float) -> None:
-        """Start the oldest command, or a scheduled read of all targets.
-
-        A target change reads all targets first. Then it writes both sides of its level.
-        """
+        """Write the oldest command, or read all targets. A target change also reads them first."""
         if self.locked or self.pending or not (self.commands or now >= self.next_target_read):
             return
         ready = now - self.mode_at <= MODE_MAX_AGE and self.mode in RUNNING_MODES
@@ -610,8 +604,7 @@ class MeasurementRefresh:
             return
         if mode_code is not None:
             self.writes = [bytes((Command.WRITE, *bytes.fromhex(REQUESTED_MODE), 1, mode_code))]
-            self.expected = {Register.BASE_MODE: BASE_MODE[mode_code]}
-            self.start_reads(self.expected, now)
+            self.start_reads((Register.BASE_MODE,), now)
             return
         self.next_target_read = now + TARGET_READ_INTERVAL
         self.start_reads(TARGETS, now)
@@ -625,10 +618,10 @@ class MeasurementRefresh:
 
     def complete_targets(self, now: float) -> Measurements | None:
         sample = self.sample.copy()
-        if self.expected:
-            if self.writes:
-                status = "No eligible handoff for a write"
-            elif sample.keys() != self.expected.keys():
+        if self.writes:
+            status = "No eligible handoff for a write"
+        elif self.expected:
+            if sample.keys() != self.expected.keys():
                 status = "Change sent; not confirmed"
             elif sample != self.expected:
                 status = "Values differ from the request"
@@ -685,28 +678,21 @@ class MeasurementRefresh:
             self.finish_refresh("Locked: probe address in use")
         if sender == Address.TOUCHSCREEN and target == Address.ERV and payload[:1] == bytes((Command.READ,)):
             self.touch_pending = True
-        if (
-            sender == Address.TOUCHSCREEN
-            and target == Address.ERV
-            and payload[:1] == bytes((Command.WRITE,))
-            and payload[1:3].hex() in TARGETS
-        ):
-            print(f"Touchscreen wrote airflow targets: {payload.hex(' ')}", flush=True)
-            self.schedule_target_read(now)
-            # Do not overwrite a choice made on the touchscreen with older values.
-            self.commands.clear()
-            if self.for_targets:
-                self.cancel_refresh("Targets changed on touchscreen; request canceled")
-        if (
-            sender == Address.TOUCHSCREEN
-            and target == Address.ERV
-            and payload[:3] == bytes((Command.WRITE, *bytes.fromhex(REQUESTED_MODE)))
-        ):
-            print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
-            # Drop only a mode change. MED must still be restored after a MAX write.
-            self.commands.pop(Register.BASE_MODE, None)
-            if Register.BASE_MODE in self.expected:
-                self.cancel_refresh("Mode changed on touchscreen; request canceled")
+        if sender == Address.TOUCHSCREEN and target == Address.ERV and payload[:1] == bytes((Command.WRITE,)):
+            register = payload[1:3].hex()
+            if register in TARGETS:
+                print(f"Touchscreen wrote airflow targets: {payload.hex(' ')}", flush=True)
+                self.schedule_target_read(now)
+                # Do not overwrite a choice made on the touchscreen with older values.
+                self.commands.clear()
+                if self.for_targets:
+                    self.cancel_refresh("Targets changed on touchscreen; request canceled")
+            elif register == REQUESTED_MODE:
+                print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
+                # Drop only a mode change. MED must still be restored after a MAX write.
+                self.commands.pop(Register.BASE_MODE, None)
+                if Register.BASE_MODE in self.pending:
+                    self.cancel_refresh("Mode changed on touchscreen; request canceled")
         if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
             if self.touch_pending:
                 self.touch_reads += 1
@@ -757,6 +743,10 @@ class MeasurementRefresh:
                 if self.writes:
                     # Never resend a write. The reads that follow show whether it worked.
                     self.writes.pop(0)
+                    if Register.BASE_MODE in self.pending:
+                        # No read is necessary. The touchscreen reads the base mode about once a second.
+                        self.finish_refresh("Mode change accepted" if self.answered else "Mode change not acknowledged")
+                        return
                 else:
                     register = self.pending.pop(0)
                     if not self.answered and self.retry is None:

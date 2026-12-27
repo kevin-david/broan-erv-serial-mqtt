@@ -181,7 +181,10 @@ class TargetDiscoveryTest(unittest.TestCase):
                     self.assertEqual(removed, str(b""))
                     self.assertIn("last_reported_at", shown)
             mode = published["homeassistant/select/attic/mode/config"]
-            self.assertEqual("erv/attic/set_mode" in mode, limits is not None)
+            if limits is None:
+                self.assertEqual(mode, str(b""))
+            else:
+                self.assertEqual(msgspec.json.decode(mode)["options"], ["MIN", "MED", "MAX"])
 
 
 class LoopStopped(Exception):
@@ -245,7 +248,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.slow_call = ""
         self.calls = 0
         self.mode = 4
-        self.base_mode = 10
+        self.base_mode = 11
 
     def spend_time(self, call: str) -> None:
         """Delay every fourth call of one kind."""
@@ -261,12 +264,13 @@ class BridgeLoopTest(unittest.TestCase):
         exchange = packet(0x10, 0x12, bytes.fromhex("20 07 20")) + packet(
             0x12, 0x10, bytes.fromhex("21 07 20 04") + bytes((self.mode, 0, 0, 0))
         )
+        base_mode = packet(0x12, 0x10, bytes.fromhex("21 02 20 04") + bytes((self.base_mode, 0, 0, 0)))
         self.events += [(self.next_cycle, exchange), (self.next_cycle + 0.01, exchange)]
         if self.next_cycle < self.no_handoff_until:
             self.next_cycle += self.CYCLE
             return
         # Telemetry in the same chunk makes the bridge publish before it uses the handoff.
-        handoff = reading(0x12, "01e0", 10) + packet(0x10, 0x12, b"\x04") + packet(0x12, 0x10, b"\x05")
+        handoff = reading(0x12, "01e0", 10) + base_mode + packet(0x10, 0x12, b"\x04") + packet(0x12, 0x10, b"\x05")
         self.events.append((self.next_cycle + 0.02, handoff))
         self.handoffs.append(self.next_cycle + 0.02 - self.start)
         self.next_cycle += self.CYCLE
@@ -303,9 +307,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.sent.append((self.now - self.start, payload))
         self.on_sent(payload)
         register = payload[1:3].hex()
-        if payload == bytes.fromhex("20 02 20"):
-            answer = packet(0x13, 0x10, bytes.fromhex("21 02 20 04") + bytes((self.base_mode, 0, 0, 0)))
-        elif payload[0] == 0x20:
+        if payload[0] == 0x20:
             answer = reading(0x13, register, self.registers[register])
         elif register == "0020":
             if register not in self.ignored_writes:
@@ -359,22 +361,18 @@ class BridgeLoopTest(unittest.TestCase):
 
     def command(self, **targets: str) -> Callable[[], None]:
         def send() -> None:
-            device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
             for key, payload in targets.items():
-                monitor.queue_command(
-                    self.commands,
-                    device,
-                    monitor.TargetSettings(35, 106),
-                    f"erv/attic/set_target/{key}",
-                    payload.encode(),
-                )
+                self.queue_command(f"set_target/{key}", payload)
 
         return send
 
     def set_mode(self, mode: str) -> Callable[[], None]:
+        return lambda: self.queue_command("set_mode", mode)
+
+    def queue_command(self, topic: str, payload: str) -> None:
         device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
         limits = monitor.TargetSettings(35, 106)
-        return lambda: monitor.queue_command(self.commands, device, limits, "erv/attic/set_mode", mode.encode())
+        monitor.queue_command(self.commands, device, limits, f"erv/attic/{topic}", payload.encode())
 
     def go_offline(self) -> None:
         self.client.online = False
@@ -399,22 +397,37 @@ class BridgeLoopTest(unittest.TestCase):
                 self.assertEqual(self.published("probe_status")[-1], "Change confirmed")
 
     def test_mode_change_is_written_once_and_reported(self) -> None:
-        for mode, code, ignored, reported, status in (
-            ("MIN", "09", False, "MIN", "Change confirmed"),
-            ("MED", "0b", False, "MED", "Change confirmed"),
-            ("MIN", "09", True, "MAX", "Values differ from the request"),
+        for mode, code, ignored, lost, reported, status in (
+            ("MIN", "09", False, 0, ["MED", "MIN"], "Mode change accepted"),
+            ("MAX", "0a", False, 0, ["MED", "MAX"], "Mode change accepted"),
+            ("MIN", "09", True, 0, ["MED"], "Mode change accepted"),
+            ("MIN", "09", False, 1, ["MED", "MIN"], "Mode change not acknowledged"),
         ):
-            with self.subTest(mode=mode, ignored=ignored):
+            with self.subTest(mode=mode, ignored=ignored, lost=lost):
                 self.setUp()
                 self.ignored_writes = {"0020"} if ignored else set()
+                self.lost_replies = {"0020": lost}
                 self.actions = [(3.0, self.set_mode(mode))]
-                self.run_loop(10)
-                self.assertEqual(self.target_writes(), [bytes.fromhex(f"40 00 20 01 {code}")])
-                self.assertEqual(self.published("base_mode"), [reported])
+                self.run_loop(9)
+                self.assertEqual([payload for _, payload in self.sent], [bytes.fromhex(f"40 00 20 01 {code}")])
+                self.assertEqual(self.published("base_mode"), reported)
                 self.assertEqual(self.published("probe_status")[-1], status)
         for mode in ("Standby", "", "min"):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.set_mode(mode)()
+
+    def test_newer_mode_choice_wins(self) -> None:
+        def touchscreen_mode() -> None:
+            self.base_mode = 10
+            self.events.append((self.now, packet(0x10, 0x12, bytes.fromhex("40 00 20 01 0a"))))
+
+        for delay, writes in ((0.001, 0), (0.2, 1)):
+            with self.subTest(delay=delay):
+                self.setUp()
+                self.actions = [(3.0, self.set_mode("MIN")), (3.0 + delay, touchscreen_mode)]
+                self.run_loop(9)
+                self.assertEqual(len(self.target_writes()), writes)
+                self.assertEqual(self.published("base_mode")[-1], "MAX")
 
     def test_mode_change_does_not_start_an_idle_erv(self) -> None:
         self.mode = 0
@@ -424,8 +437,8 @@ class BridgeLoopTest(unittest.TestCase):
 
     def test_touchscreen_mode_wins_but_med_is_still_restored(self) -> None:
         def touchscreen_mode() -> None:
-            self.base_mode = 11
-            self.events.append((self.now, packet(0x10, 0x12, bytes.fromhex("40 00 20 01 0b"))))
+            self.base_mode = 10
+            self.events.append((self.now, packet(0x10, 0x12, bytes.fromhex("40 00 20 01 0a"))))
 
         def touch_after_max_write(payload: bytes) -> None:
             if payload[1:3].hex() == "0e50" and payload[0] == 0x40:
@@ -435,7 +448,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.on_sent = touch_after_max_write
         self.actions = [(3.0, self.command(max_exhaust_target="90"))]
         self.run_loop(20)
-        self.assertEqual(self.base_mode, 11)
+        self.assertEqual(self.base_mode, 10)
         self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))
 
     def test_max_change_keeps_med(self) -> None:
