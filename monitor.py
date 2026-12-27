@@ -168,6 +168,7 @@ RECOVERY_EXCHANGES = 3
 PASSIVE_SAMPLE_MAX_AGE = 2
 TARGET_READ_INTERVAL = 600
 TARGET_REREAD_DELAY = 30
+BASE_MODE_EXPIRY = 60
 
 
 class Register(StrEnum):
@@ -220,7 +221,7 @@ FIELDS: dict[Register, RegisterField] = {
     Register.MIN_EXHAUST_TARGET: RegisterField("MIN exhaust target", "min_exhaust_target", "CFM", None),
     Register.MAX_SUPPLY_TARGET: RegisterField("MAX supply target", "max_supply_target", "CFM", None),
     Register.MAX_EXHAUST_TARGET: RegisterField("MAX exhaust target", "max_exhaust_target", "CFM", None),
-    Register.BASE_MODE: RegisterField("Base mode", "base_mode", None, 60),
+    Register.BASE_MODE: RegisterField("Base mode", "base_mode", None, BASE_MODE_EXPIRY),
     Register.ACTIVE_MODE: RegisterField("Active mode", "active_mode", None, 60),
     Register.TOUCHSCREEN_HUMIDITY: RegisterField("Touchscreen humidity", "touchscreen_humidity", "%", 90),
     Register.TOUCHSCREEN_TEMPERATURE: RegisterField("Touchscreen temperature", "touchscreen_temperature", "°C", 90),
@@ -407,12 +408,7 @@ def extract_frames(buffer: bytearray) -> Iterator[bytes]:
         yield frame
 
 
-class FrameReadings(msgspec.Struct):
-    values: Measurements = msgspec.field(default_factory=dict)
-    active_mode: str | None = None
-
-
-def decode_readings(frame: bytes) -> FrameReadings:
+def decode_readings(frame: bytes) -> Measurements:
     touchscreen_write = (
         frame[FrameIndex.TARGET] == Address.ERV
         and frame[FrameIndex.SENDER] == Address.TOUCHSCREEN
@@ -420,15 +416,15 @@ def decode_readings(frame: bytes) -> FrameReadings:
     )
     erv_reply = frame[FrameIndex.SENDER] == Address.ERV and frame[HEADER_SIZE] == Command.REPLY
     if not (touchscreen_write or erv_reply):
-        return FrameReadings()
+        return {}
     cursor = HEADER_SIZE + 1
-    decoded = FrameReadings()
+    decoded: Measurements = {}
     while cursor + REGISTER_HEADER_SIZE <= len(frame) - TRAILER_SIZE:
         register_code = frame[cursor : cursor + 2].hex()
         length = frame[cursor + 2]
         end = cursor + REGISTER_HEADER_SIZE + length
         if end > len(frame) - TRAILER_SIZE:
-            return FrameReadings()
+            return {}
         raw = frame[cursor + REGISTER_HEADER_SIZE : end]
         cursor = end
         try:
@@ -440,8 +436,6 @@ def decode_readings(frame: bytes) -> FrameReadings:
         if register in (Register.BASE_MODE, Register.ACTIVE_MODE) and length in (1, SCALAR_SIZE):
             code = int.from_bytes(raw, "little")
             value = MODE_OPTIONS[register].get(code, "Unknown")
-            if register == Register.ACTIVE_MODE:
-                decoded.active_mode = value
         elif register in (Register.FILTER_LIFE, Register.UPTIME, Register.WARNING) and length == SCALAR_SIZE:
             count = int.from_bytes(raw, "little")
             if register == Register.FILTER_LIFE:
@@ -462,8 +456,8 @@ def decode_readings(frame: bytes) -> FrameReadings:
             value = round(decoded_float, 2)
         else:
             continue
-        decoded.values[register] = value
-    return decoded if cursor == len(frame) - TRAILER_SIZE else FrameReadings()
+        decoded[register] = value
+    return decoded if cursor == len(frame) - TRAILER_SIZE else {}
 
 
 class TargetPlan(msgspec.Struct, frozen=True):
@@ -524,7 +518,10 @@ class MeasurementRefresh:
         self.commands = commands
         self.limits = limits
         self.next_target_read = float("inf")
-        self.mode: str | None = None
+        self.mode: Reading | None = None
+        self.base_mode: Reading | None = None
+        # There is no old base mode to clear before the first report.
+        self.base_mode_at = float("inf")
         self.mode_at = self.last_sent = float("-inf")
         self.passive: dict[Register, tuple[float, Reading]] = {}
         self.pending: list[Register] = []
@@ -543,6 +540,10 @@ class MeasurementRefresh:
         self.handoff: float | None = None
         self.locked = False
         self.status: str | RefreshStatus = RefreshStatus.READY
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.pending or self.writes)
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
         if any(self.sample.get(register) != self.expected[register] for register in MED_TARGETS if self.expected):
@@ -588,7 +589,7 @@ class MeasurementRefresh:
 
     def request_targets(self, now: float) -> None:
         """Write the oldest command, or read all targets. A target change also reads them first."""
-        if self.locked or self.pending or not (self.commands or now >= self.next_target_read):
+        if self.locked or self.busy or not (self.commands or now >= self.next_target_read):
             return
         ready = now - self.mode_at <= MODE_MAX_AGE and self.mode in RUNNING_MODES
         if not ready and not self.commands:
@@ -601,13 +602,12 @@ class MeasurementRefresh:
                 self.changes = {register: self.commands.pop(register) for register in pair if register in waiting}
         if not ready:
             self.finish_refresh("Nothing changed; the ERV is not in a running mode")
-            return
-        if mode_code is not None:
+        elif mode_code is not None:
             self.writes = [bytes((Command.WRITE, *bytes.fromhex(REQUESTED_MODE), 1, mode_code))]
-            self.start_reads((Register.BASE_MODE,), now)
-            return
-        self.next_target_read = now + TARGET_READ_INTERVAL
-        self.start_reads(TARGETS, now)
+            self.start_reads((), now)
+        else:
+            self.next_target_read = now + TARGET_READ_INTERVAL
+            self.start_reads(TARGETS, now)
 
     def start_reads(self, registers: Iterable[Register], now: float) -> None:
         self.pending = list(registers)
@@ -622,11 +622,11 @@ class MeasurementRefresh:
             status = "No eligible handoff for a write"
         elif self.expected:
             if sample.keys() != self.expected.keys():
-                status = "Change sent; not confirmed"
+                status = "Targets written; not confirmed"
             elif sample != self.expected:
-                status = "Values differ from the request"
+                status = "Targets differ from the requested values"
             else:
-                status = "Change confirmed"
+                status = "Targets confirmed"
         elif len(sample) != len(TARGETS):
             status = "Targets not changed; current values incomplete" if self.changes else "Targets partly read"
         elif self.limits is None or not self.changes:
@@ -650,7 +650,7 @@ class MeasurementRefresh:
         return sample
 
     def request_refresh(self, now: float) -> Measurements | None:
-        if self.locked or self.pending:
+        if self.locked or self.busy:
             return
         if all(
             register in self.passive and now - self.passive[register][0] < PASSIVE_SAMPLE_MAX_AGE
@@ -665,7 +665,7 @@ class MeasurementRefresh:
         else:
             self.start_reads(PROBE_ORDER, now)
 
-    def observe_frame(self, frame: bytes, now: float, decoded: FrameReadings) -> None:
+    def observe_frame(self, frame: bytes, now: float, decoded: Measurements) -> None:
         target, sender = frame[FrameIndex.TARGET : FrameIndex.SENDER + 1]
         payload = frame[HEADER_SIZE:-TRAILER_SIZE]
         was_yielded = self.yielded
@@ -691,13 +691,17 @@ class MeasurementRefresh:
                 print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
                 # Drop only a mode change. MED must still be restored after a MAX write.
                 self.commands.pop(Register.BASE_MODE, None)
-                if Register.BASE_MODE in self.pending:
-                    self.cancel_refresh("Mode changed on touchscreen; request canceled")
+                # The old base mode can be wrong until the next report.
+                self.base_mode = None
+                if self.writes and not self.pending and self.sent is None:
+                    self.finish_refresh("Mode changed on touchscreen; request canceled")
         if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
             if self.touch_pending:
                 self.touch_reads += 1
             self.touch_pending = False
-            mode = decoded.active_mode
+            if Register.BASE_MODE in decoded:
+                self.base_mode, self.base_mode_at = decoded[Register.BASE_MODE], now
+            mode = decoded.get(Register.ACTIVE_MODE)
             if mode is not None:
                 if self.mode != mode:
                     self.passive.clear()
@@ -705,7 +709,7 @@ class MeasurementRefresh:
                     if self.pending and not self.for_targets:
                         self.cancel_refresh("Mode changed; refresh canceled")
                 self.mode, self.mode_at = mode, now
-            for register, value in decoded.values.items():
+            for register, value in decoded.items():
                 if register in PROBE_ORDER:
                     self.passive[register] = (now, value)
         if (
@@ -714,11 +718,10 @@ class MeasurementRefresh:
             and target == Address.PROBE
             and now - self.sent <= REPLY_TIMEOUT
         ):
-            register = self.pending[0]
             if self.writes:
                 self.answered = payload[:1] == bytes((Command.WRITE_ACK,))
-            elif register in decoded.values:
-                self.sample[register] = decoded.values[register]
+            elif self.pending[0] in decoded:
+                self.sample[self.pending[0]] = decoded[self.pending[0]]
                 self.answered = True
         if (
             was_yielded
@@ -730,7 +733,7 @@ class MeasurementRefresh:
             self.handoff = now
 
     def advance_refresh(self, fd: int, now: float, buffer: bytearray) -> Measurements | None:
-        if not self.pending:
+        if not self.busy:
             if self.status is RefreshStatus.COOLDOWN and now - self.last_sent >= PROBE_COOLDOWN_SECONDS:
                 self.status = RefreshStatus.READY
             return
@@ -741,10 +744,10 @@ class MeasurementRefresh:
                     self.finish_refresh(self.cancel_reason)
                     return
                 if self.writes:
-                    # Never resend a write. The reads that follow show whether it worked.
+                    # Never resend a write. For a target, the reads that follow show whether it worked.
                     self.writes.pop(0)
-                    if Register.BASE_MODE in self.pending:
-                        # No read is necessary. The touchscreen reads the base mode about once a second.
+                    if not self.pending:
+                        # For a mode, the touchscreen reads the base mode about once a second.
                         self.finish_refresh("Mode change accepted" if self.answered else "Mode change not acknowledged")
                         return
                 else:
@@ -768,6 +771,9 @@ class MeasurementRefresh:
             if self.sample:
                 return self.collect_sample()
             self.finish_refresh("No eligible handoff")
+            return
+        if self.writes and not self.pending and self.base_mode not in MODE_CODES:
+            self.finish_refresh("Nothing changed; the ERV is in standby or its base mode is not known")
             return
         # MED must be restored after a MAX write, even if the ERV is now idle.
         restoring = len(self.writes) == 1 and not self.changes.keys().isdisjoint(MAX_TARGETS)
@@ -937,14 +943,14 @@ def run_bridge(
             # A report made while MQTT was down did not reach the broker.
             refresh.schedule_target_read(now)
         # Measurements get the next free slot, so target requests cannot hold them back.
-        scheduled = not refresh.pending and now >= max(next_poll, refresh.last_sent + PROBE_COOLDOWN_SECONDS)
+        scheduled = not refresh.busy and now >= max(next_poll, refresh.last_sent + PROBE_COOLDOWN_SECONDS)
         if scheduled:
             next_poll = now + poll_interval
         if not client.is_connected():
             # Do not apply an old command after a reconnect.
             commands.clear()
         manual = False
-        if not refresh.pending and client.is_connected():
+        if not refresh.busy and client.is_connected():
             with suppress(queue.Empty):
                 manual = requests.get_nowait()
         sample = None
@@ -972,8 +978,12 @@ def run_bridge(
             and client.publish(device.status_topic, refresh.status).rc == mqtt.MQTT_ERR_SUCCESS
         ):
             last_status = refresh.status
+        if now - refresh.base_mode_at > BASE_MODE_EXPIRY and client.is_connected():
+            # A select has no expiry in Home Assistant, so an old mode must be cleared here.
+            refresh.base_mode, refresh.base_mode_at = None, now
+            client.publish(device.reading_topic(FIELDS[Register.BASE_MODE].key), "Unknown")
         timeout = SERIAL_WAIT
-        if refresh.pending and refresh.sent is None and refresh.handoff is not None:
+        if refresh.busy and refresh.sent is None and refresh.handoff is not None:
             until_send = refresh.handoff + HANDOFF_MIN_AGE - time.monotonic()
             timeout = max(0, until_send) if until_send > HANDOFF_MIN_AGE - HANDOFF_MAX_AGE else timeout
         stalled = time.monotonic() - last_wait > MAX_STALL
@@ -1003,7 +1013,7 @@ def run_bridge(
                 device.availability_topic, "online", qos=1, retain=True
             ).rc == mqtt.MQTT_ERR_SUCCESS:
                 last_online = now
-            for register, value in decoded.values.items():
+            for register, value in decoded.items():
                 field = FIELDS[register]
                 key = field.key
                 previous = last_publish.get(register)
