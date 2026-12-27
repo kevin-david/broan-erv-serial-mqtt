@@ -201,9 +201,9 @@ FAN_SPEED = (Register.SUPPLY_FAN_SPEED, Register.EXHAUST_FAN_SPEED)
 # collision or repeated manual requests cannot turn into back-to-back probes.
 PROBE_COOLDOWN_SECONDS = 60
 POLL_EXPIRY_GRACE_SECONDS = 60
-RUNNING_MODES = frozenset(("Low", "Medium", "High", "Override"))
-MODE = {0: "Idle", 1: "Low", 2: "High", 3: "Turbo", 4: "Medium", 5: "Override"}
 MODE_CODES = {"MIN": 9, "MED": 11, "MAX": 10}
+RUNNING_MODES = frozenset((*MODE_CODES, "Override"))
+MODE = {0: "Idle", 1: "MIN", 2: "MAX", 3: "Turbo", 4: "MED", 5: "Override"}
 BASE_MODE = {1: "Standby", **{code: name for name, code in MODE_CODES.items()}}
 # The touchscreen mode is written here. The ERV reports the result as the base mode.
 REQUESTED_MODE = "0020"
