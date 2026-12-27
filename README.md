@@ -48,17 +48,19 @@ Two of four four-register trials returned valid replies when the request started
 
 If the bridge reports a recovery lock, it stops transmitting until it restarts. Stop the bridge and check the touchscreen before restarting it.
 
-## Experimental airflow targets
+## Experimental controls
 
-Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `lowest_cfm` and `highest_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls: supply and exhaust for each mode, MIN, MED, and MAX. The two limits apply to all six. They replace the read-only target sensors. Remove the table to go back to the sensors.
+Get active reads working first. Then add a `[writable_targets]` table to `settings.toml` with the `lowest_cfm` and `highest_cfm` your ERV supports, and restart the bridge. Home Assistant gets six number controls: supply and exhaust for each mode, MIN, MED, and MAX. The two limits apply to all six. They replace the read-only target sensors. The table also adds a **Mode** select with MIN, MED, and MAX. Remove the table to go back to the sensors.
 
-Each request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads all six targets back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
+Each airflow request changes one level: MIN, MED, or MAX. The bridge first reads all six targets. It rejects a change that would break MIN ≤ MED ≤ MAX on either side, so to raise MED above the current MAX, raise MAX first. It skips the write if the ERV already has the value. It sends supply and exhaust together, as the touchscreen does, and never resends a write. It then reads all six targets back. The number in Home Assistant shows what the ERV reports. **Serial refresh status** shows whether the change was confirmed.
 
 On the tested B160E75RS, a MAX write makes the ERV reset MED to 40% of the way from MIN to MAX on each side. This also happens without the touchscreen writing anything. The bridge writes MED again after each MAX change. If the bus fails between the two writes, MED can stay at the reset value, and the status says `MED not verified`.
 
+A mode request writes the same setting as the touchscreen, then reads the base mode back. The select shows the base mode, which the override input does not change. It is blank in standby. The bridge does not change the mode while the ERV is idle, so it cannot start an ERV that someone stopped. A mode change on the touchscreen cancels a mode request that is still waiting.
+
 A target change on the touchscreen is logged and cancels requests that are waiting or in progress. An MQTT disconnect discards waiting requests. Do not send commands with the MQTT retain flag. The bridge ignores a retained command that the broker replays, but it applies one that arrives while the bridge is connected. While the ERV runs, the bridge reads the targets every 10 minutes. It reads them again within about 30 seconds after a touchscreen change, an unconfirmed write, or an MQTT reconnect.
 
-MIN, MED, and MAX writes work on the tested unit. The one MIN change that we checked, MIN supply 35 to 36, did not move the other five targets. MIN exhaust changes are not tested. The ERV can ignore a write without an error. In that case the old value stays, and the status says that the targets differ. We do not know how the ERV stores the targets, so avoid automations that change them often.
+MIN, MED, and MAX writes work on the tested unit. The one MIN change that we checked, MIN supply 35 to 36, did not move the other five targets. MIN exhaust changes are not tested. The ERV can ignore a write without an error. In that case the old value stays, and the status says that the values differ. We do not know how the ERV stores the targets, so avoid automations that change them often.
 
 ## Platform support
 

@@ -180,6 +180,8 @@ class TargetDiscoveryTest(unittest.TestCase):
                     shown, removed = (sensor, number) if limits is None else (number, sensor)
                     self.assertEqual(removed, str(b""))
                     self.assertIn("last_reported_at", shown)
+            mode = published["homeassistant/select/attic/mode/config"]
+            self.assertEqual("erv/attic/set_mode" in mode, limits is not None)
 
 
 class LoopStopped(Exception):
@@ -243,6 +245,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.slow_call = ""
         self.calls = 0
         self.mode = 4
+        self.base_mode = 10
 
     def spend_time(self, call: str) -> None:
         """Delay every fourth call of one kind."""
@@ -300,8 +303,14 @@ class BridgeLoopTest(unittest.TestCase):
         self.sent.append((self.now - self.start, payload))
         self.on_sent(payload)
         register = payload[1:3].hex()
-        if payload[0] == 0x20:
+        if payload == bytes.fromhex("20 02 20"):
+            answer = packet(0x13, 0x10, bytes.fromhex("21 02 20 04") + bytes((self.base_mode, 0, 0, 0)))
+        elif payload[0] == 0x20:
             answer = reading(0x13, register, self.registers[register])
+        elif register == "0020":
+            if register not in self.ignored_writes:
+                self.base_mode = payload[4]
+            answer = packet(0x13, 0x10, bytes.fromhex("41 00 20"))
         else:
             if register not in self.ignored_writes:
                 self.apply_write(payload)
@@ -352,7 +361,7 @@ class BridgeLoopTest(unittest.TestCase):
         def send() -> None:
             device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
             for key, payload in targets.items():
-                monitor.queue_target_command(
+                monitor.queue_command(
                     self.commands,
                     device,
                     monitor.TargetSettings(35, 106),
@@ -361,6 +370,11 @@ class BridgeLoopTest(unittest.TestCase):
                 )
 
         return send
+
+    def set_mode(self, mode: str) -> Callable[[], None]:
+        device = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
+        limits = monitor.TargetSettings(35, 106)
+        return lambda: monitor.queue_command(self.commands, device, limits, "erv/attic/set_mode", mode.encode())
 
     def go_offline(self) -> None:
         self.client.online = False
@@ -382,7 +396,47 @@ class BridgeLoopTest(unittest.TestCase):
                 self.assertEqual(
                     [self.reported_target(key) for key in monitor.TARGET_BY_KEY], [35, 35, 70, 55, 106, 106]
                 )
-                self.assertEqual(self.published("probe_status")[-1], "Targets confirmed")
+                self.assertEqual(self.published("probe_status")[-1], "Change confirmed")
+
+    def test_mode_change_is_written_once_and_reported(self) -> None:
+        for mode, code, ignored, reported, status in (
+            ("MIN", "09", False, "MIN", "Change confirmed"),
+            ("MED", "0b", False, "MED", "Change confirmed"),
+            ("MIN", "09", True, "MAX", "Values differ from the request"),
+        ):
+            with self.subTest(mode=mode, ignored=ignored):
+                self.setUp()
+                self.ignored_writes = {"0020"} if ignored else set()
+                self.actions = [(3.0, self.set_mode(mode))]
+                self.run_loop(10)
+                self.assertEqual(self.target_writes(), [bytes.fromhex(f"40 00 20 01 {code}")])
+                self.assertEqual(self.published("base_mode"), [reported])
+                self.assertEqual(self.published("probe_status")[-1], status)
+        for mode in ("Standby", "", "min"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.set_mode(mode)()
+
+    def test_mode_change_does_not_start_an_idle_erv(self) -> None:
+        self.mode = 0
+        self.actions = [(3.0, self.set_mode("MED"))]
+        self.run_loop(20)
+        self.assertEqual(self.sent, [])
+
+    def test_touchscreen_mode_wins_but_med_is_still_restored(self) -> None:
+        def touchscreen_mode() -> None:
+            self.base_mode = 11
+            self.events.append((self.now, packet(0x10, 0x12, bytes.fromhex("40 00 20 01 0b"))))
+
+        def touch_after_max_write(payload: bytes) -> None:
+            if payload[1:3].hex() == "0e50" and payload[0] == 0x40:
+                self.set_mode("MIN")()
+                self.actions.append((self.now - self.start + 0.03, touchscreen_mode))
+
+        self.on_sent = touch_after_max_write
+        self.actions = [(3.0, self.command(max_exhaust_target="90"))]
+        self.run_loop(20)
+        self.assertEqual(self.base_mode, 11)
+        self.assertEqual((self.registers["0622"], self.registers["0822"]), (70, 55))
 
     def test_max_change_keeps_med(self) -> None:
         def block_handoffs_before_write(_payload: bytes) -> None:
@@ -397,14 +451,14 @@ class BridgeLoopTest(unittest.TestCase):
                 self.run_loop(20)
                 self.assertEqual([self.registers[key] for key in ("0622", "0822", "0e50", "0f50")], [70, 55, 106, 90])
                 self.assertEqual(self.reported_target("med_exhaust_target"), 55)
-                self.assertEqual(self.published("probe_status")[-1], "Targets confirmed")
+                self.assertEqual(self.published("probe_status")[-1], "Change confirmed")
 
     def test_min_change_writes_only_min(self) -> None:
         self.actions = [(3.0, self.command(min_supply_target="36"))]
         self.run_loop(10)
         self.assertEqual(self.target_writes(), [bytes.fromhex("40 0a 50 04 00 00 10 42 0b 50 04 00 00 0c 42")])
         self.assertEqual([self.reported_target(key) for key in monitor.TARGET_BY_KEY], [36, 35, 70, 55, 106, 106])
-        self.assertEqual(self.published("probe_status")[-1], "Targets confirmed")
+        self.assertEqual(self.published("probe_status")[-1], "Change confirmed")
 
     def test_unsafe_changes_are_not_written(self) -> None:
         scenarios: tuple[tuple[str, dict[str, str], dict[str, float], dict[str, int]], ...] = (
@@ -467,7 +521,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.actions = [(3.0, self.command(med_exhaust_target="60"))]
         self.run_loop(10)
         self.assertEqual(self.reported_target("min_exhaust_target"), 40)
-        self.assertEqual(self.published("probe_status")[-1], "Targets differ from the requested values")
+        self.assertEqual(self.published("probe_status")[-1], "Values differ from the request")
 
     def test_unconfirmed_target_is_not_reported_until_it_is_read_again(self) -> None:
         def lose_read_back(payload: bytes) -> None:
@@ -491,7 +545,7 @@ class BridgeLoopTest(unittest.TestCase):
         self.run_loop(45)
         self.assertEqual(self.target_writes(), [])
         self.assertEqual([self.reported_target(key) for key in monitor.TARGET_BY_KEY], [35, 35, 70, 55, 106, 106])
-        self.assertIn("No eligible handoff for a target write; MED not verified", self.published("probe_status"))
+        self.assertIn("No eligible handoff for a write; MED not verified", self.published("probe_status"))
 
     def test_bridge_stops_transmitting_when_the_touchscreen_does_not_recover(self) -> None:
         def silence_touchscreen(payload: bytes) -> None:

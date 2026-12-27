@@ -66,6 +66,10 @@ class DeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     def target_topic(self, key: str) -> str:
         return f"{self.topic}/set_target/{key}"
 
+    @property
+    def mode_topic(self) -> str:
+        return f"{self.topic}/set_mode"
+
     def discovery_topic(self, component: str, key: str) -> str:
         return f"homeassistant/{component}/{self.id}/{key}/config"
 
@@ -198,7 +202,10 @@ PROBE_COOLDOWN_SECONDS = 60
 POLL_EXPIRY_GRACE_SECONDS = 60
 RUNNING_MODES = frozenset(("Low", "Medium", "High", "Override"))
 MODE = {0: "Idle", 1: "Low", 2: "High", 3: "Turbo", 4: "Medium", 5: "Override"}
-BASE_MODE = {1: "Standby", 9: "MIN", 10: "MAX", 11: "MED"}
+MODE_CODES = {"MIN": 9, "MED": 11, "MAX": 10}
+BASE_MODE = {1: "Standby", **{code: name for name, code in MODE_CODES.items()}}
+# The touchscreen mode is written here. The ERV reports the result as the base mode.
+REQUESTED_MODE = "0020"
 MODE_OPTIONS = {Register.BASE_MODE: BASE_MODE, Register.ACTIVE_MODE: MODE}
 FIELDS: dict[Register, RegisterField] = {
     Register.INTAKE_TEMPERATURE: RegisterField("Intake temperature", "intake_temperature", "°C", 60),
@@ -341,7 +348,23 @@ def publish_discovery(
             config.update(entity_category="diagnostic", icon="mdi:alert-outline")
         client.publish(device.discovery_topic("sensor", key), json.dumps(config), qos=1, retain=True)
     if limits is not None:
-        client.subscribe([(device.target_topic(key), 0) for key in TARGET_BY_KEY])
+        client.subscribe([(device.target_topic(key), 0) for key in TARGET_BY_KEY] + [(device.mode_topic, 0)])
+    mode = {
+        "name": "Mode",
+        "unique_id": f"{device.id}_mode_control",
+        "device": device_info,
+        "availability_topic": device.availability_topic,
+        "state_topic": device.reading_topic(FIELDS[Register.BASE_MODE].key),
+        # Home Assistant shows "None" as unknown, for example in standby.
+        "value_template": f"{{{{ value if value in {list(MODE_CODES)} else 'None' }}}}",
+        "command_topic": device.mode_topic,
+        "options": list(MODE_CODES),
+        "icon": "mdi:fan",
+        "retain": False,
+        "qos": 0,
+    }
+    mode_config = b"" if limits is None else json.dumps(mode)
+    client.publish(device.discovery_topic("select", "mode"), mode_config, qos=1, retain=True)
     button_config_topic = device.discovery_topic("button", "refresh_airflow")
     status_config_topic = device.discovery_topic("sensor", "probe_status")
     if not probes_enabled:
@@ -452,9 +475,15 @@ class TargetPlan(msgspec.Struct, frozen=True):
     expected: Measurements
 
 
-def queue_target_command(
+def queue_command(
     commands: dict[Register, int], device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes
 ) -> None:
+    if topic == device.mode_topic:
+        mode = payload.decode()
+        if mode not in MODE_CODES:
+            raise ValueError(f"unknown mode {mode}")
+        commands[Register.BASE_MODE] = MODE_CODES[mode]
+        return
     register = {device.target_topic(key): register for key, register in TARGET_BY_KEY.items()}.get(topic)
     if register is None:
         raise ValueError(f"unknown target {topic}")
@@ -519,10 +548,10 @@ class MeasurementRefresh:
         self.status: str | RefreshStatus = RefreshStatus.READY
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
-        if any(self.sample.get(register) != self.expected[register] for register in MED_TARGETS if self.expected):
+        if any(self.sample.get(register) != self.expected.get(register) for register in MED_TARGETS if self.expected):
             status = f"{status}; MED not verified"
         if self.for_targets:
-            print(f"Airflow targets: {status}", flush=True)
+            print(f"ERV settings: {status}", flush=True)
         self.pending.clear()
         self.writes.clear()
         self.sample.clear()
@@ -561,7 +590,10 @@ class MeasurementRefresh:
             self.next_target_read = min(self.next_target_read, now + TARGET_REREAD_DELAY)
 
     def request_targets(self, now: float) -> None:
-        """Read all targets. Then write the oldest command and the other side of its level."""
+        """Start the oldest command, or a scheduled read of all targets.
+
+        A target change reads all targets first. Then it writes both sides of its level.
+        """
         if self.locked or self.pending or not (self.commands or now >= self.next_target_read):
             return
         ready = now - self.mode_at <= MODE_MAX_AGE and self.mode in RUNNING_MODES
@@ -569,11 +601,17 @@ class MeasurementRefresh:
             return
         self.for_targets = True
         waiting = list(self.commands)
+        mode_code = self.commands.pop(Register.BASE_MODE) if waiting[:1] == [Register.BASE_MODE] else None
         for pair in TARGET_PAIRS:
             if waiting and waiting[0] in pair:
                 self.changes = {register: self.commands.pop(register) for register in pair if register in waiting}
         if not ready:
-            self.finish_refresh("Targets not changed; the ERV is not in a running mode")
+            self.finish_refresh("Nothing changed; the ERV is not in a running mode")
+            return
+        if mode_code is not None:
+            self.writes = [bytes((Command.WRITE, *bytes.fromhex(REQUESTED_MODE), 1, mode_code))]
+            self.expected = {Register.BASE_MODE: BASE_MODE[mode_code]}
+            self.start_reads(self.expected, now)
             return
         self.next_target_read = now + TARGET_READ_INTERVAL
         self.start_reads(TARGETS, now)
@@ -589,13 +627,13 @@ class MeasurementRefresh:
         sample = self.sample.copy()
         if self.expected:
             if self.writes:
-                status = "No eligible handoff for a target write"
+                status = "No eligible handoff for a write"
             elif sample.keys() != self.expected.keys():
-                status = "Targets written; not confirmed"
+                status = "Change sent; not confirmed"
             elif sample != self.expected:
-                status = "Targets differ from the requested values"
+                status = "Values differ from the request"
             else:
-                status = "Targets confirmed"
+                status = "Change confirmed"
         elif len(sample) != len(TARGETS):
             status = "Targets not changed; current values incomplete" if self.changes else "Targets partly read"
         elif self.limits is None or not self.changes:
@@ -659,6 +697,16 @@ class MeasurementRefresh:
             self.commands.clear()
             if self.for_targets:
                 self.cancel_refresh("Targets changed on touchscreen; request canceled")
+        if (
+            sender == Address.TOUCHSCREEN
+            and target == Address.ERV
+            and payload[:3] == bytes((Command.WRITE, *bytes.fromhex(REQUESTED_MODE)))
+        ):
+            print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
+            # Drop only a mode change. MED must still be restored after a MAX write.
+            self.commands.pop(Register.BASE_MODE, None)
+            if Register.BASE_MODE in self.expected:
+                self.cancel_refresh("Mode changed on touchscreen; request canceled")
         if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
             if self.touch_pending:
                 self.touch_reads += 1
@@ -751,7 +799,7 @@ class MeasurementRefresh:
             payload = self.writes[0]
             # MED must get its own time after a MAX write resets it.
             self.deadline = now + REFRESH_TIMEOUT
-            self.status = "Writing airflow targets"
+            self.status = "Writing settings"
         else:
             payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
             self.status = f"Reading {FIELDS[self.pending[0]].key.replace('_', ' ')}"
@@ -840,9 +888,9 @@ def main() -> None:
                     requests.put_nowait(True)
         elif limits is not None:
             try:
-                queue_target_command(commands, device, limits, message.topic, message.payload)
+                queue_command(commands, device, limits, message.topic, message.payload)
             except ValueError as error:
-                print(f"Airflow target command rejected: {error}", file=sys.stderr, flush=True)
+                print(f"Command rejected: {error}", file=sys.stderr, flush=True)
 
     if probes_enabled:
         client.on_message = on_message
