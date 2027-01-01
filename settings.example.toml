@@ -15,6 +15,7 @@ port = "/dev/ttyUSB0"
 [polling]
 enabled = false
 interval_seconds = 0
+# timed_override = true  # Requires enabled = true and a controller that polls 0330.
 
 # Optional. Add this table to set the airflow targets from Home Assistant.
 # Home Assistant gets a supply and an exhaust control for each mode: MIN, MED, and MAX.

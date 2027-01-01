@@ -62,6 +62,12 @@ A target change on the touchscreen is logged and cancels requests that are waiti
 
 MIN, MED, and MAX writes work on the tested unit. The one MIN change that we checked, MIN supply 35 to 36, did not move the other five targets. MIN exhaust changes are not tested. The ERV can ignore a write without an error. For a target, the old value stays and the status says that the targets differ. For a mode, the status can still say `Mode change accepted`, so check the select. We do not know how the ERV stores the targets, so avoid automations that change them often.
 
+### Timed override
+
+On the B160E75RS with VTTOUCHW and firmware 1.101.40, enable `timed_override = true` under `[polling]` with polling enabled. Publish a Unix stop time in seconds up to 24 hours ahead to `erv/<device id>/override_until`, without retention. For ongoing demand, send a stop time two minutes ahead every 15 seconds. Send `off` to end a bridge-controlled run early or `release` to yield to a relay without sending any serial command.
+
+The bridge writes the duration and OVR together. Each run lasts at most 120 seconds. With 60 seconds or less remaining it extends the timer if the deadline calls for it. Cancellation restarts the timer at one second. Check Active mode and Override timer (register `0330`) for the actual result. A held contact reports 4294966. Without fresh timer and mode reports the bridge cannot start or renew OVR. After a disconnect or restart it lets an existing override expire and waits for fresh demand.
+
 ## Platform support
 
 The serial protocol can run on other platforms. This bridge uses POSIX terminal settings and checks serial readiness through `select()` and I run it on Linux. [pySerial](https://pyserial.readthedocs.io/en/latest/pyserial_api.html) can open ports on Linux, macOS, and Windows. A port of this bridge would also need to handle readiness and exclusive access on the target OS and verify active-read timing on a real bus.

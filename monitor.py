@@ -15,6 +15,7 @@ import threading
 import time
 import tomllib
 import tty
+from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -87,6 +88,7 @@ class SerialSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 class PollingSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     enabled: bool
     interval_seconds: int
+    timed_override: bool = False
 
 
 class TargetSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -179,6 +181,7 @@ class Register(StrEnum):
     POWER = "2350"
     BASE_MODE = "0220"
     ACTIVE_MODE = "0720"
+    COUNTDOWN = "0330"
     TOUCHSCREEN_HUMIDITY = "0450"
     FILTER_LIFE = "0830"
     UPTIME = "1400"
@@ -222,6 +225,7 @@ FIELDS: dict[Register, RegisterField] = {
     Register.MAX_SUPPLY_TARGET: RegisterField("MAX supply target", "max_supply_target", "CFM", None),
     Register.MAX_EXHAUST_TARGET: RegisterField("MAX exhaust target", "max_exhaust_target", "CFM", None),
     Register.BASE_MODE: RegisterField("Base mode", "base_mode", None, BASE_MODE_EXPIRY),
+    Register.COUNTDOWN: RegisterField("Override timer", "override_timer", "s", 20),
     Register.ACTIVE_MODE: RegisterField("Active mode", "active_mode", None, 60),
     Register.TOUCHSCREEN_HUMIDITY: RegisterField("Touchscreen humidity", "touchscreen_humidity", "%", 90),
     Register.TOUCHSCREEN_TEMPERATURE: RegisterField("Touchscreen temperature", "touchscreen_temperature", "°C", 90),
@@ -436,6 +440,8 @@ def decode_readings(frame: bytes) -> Measurements:
         if register in (Register.BASE_MODE, Register.ACTIVE_MODE) and length in (1, SCALAR_SIZE):
             code = int.from_bytes(raw, "little")
             value = MODE_OPTIONS[register].get(code, "Unknown")
+        elif register == Register.COUNTDOWN and length == SCALAR_SIZE:
+            value = int.from_bytes(raw, "little")
         elif register in (Register.FILTER_LIFE, Register.UPTIME, Register.WARNING) and length == SCALAR_SIZE:
             count = int.from_bytes(raw, "little")
             if register == Register.FILTER_LIFE:
@@ -510,11 +516,60 @@ def plan_target_change(limits: TargetSettings, current: Measurements, changes: M
     return TargetPlan(writes, {**desired})
 
 
+class TimedOverride:
+    """Only control a timer we started. A relay or wall control can take over."""
+
+    def __init__(self) -> None:
+        self.until = self.owned_until = self.retry_at = 0.0
+        self.remaining = 0
+        self.reported = float("-inf")
+        self.cancel = False
+
+    def request(self, payload: bytes, now: float, epoch: float) -> None:
+        if payload == b"release":
+            self.until = self.owned_until = 0
+        elif payload == b"off":
+            self.until = 0
+        elif re.fullmatch(rb"[0-9]{10}", payload) and 0 < (seconds := int(payload) - epoch) <= SECONDS_PER_DAY:
+            self.until = now + seconds
+        else:
+            raise ValueError("Expected a future Unix timestamp within one day, off or release")
+        self.cancel = payload == b"off"
+
+    def observe(self, remaining: int, now: float) -> None:
+        self.remaining, self.reported = remaining, now
+        if remaining > 120 or (now >= self.retry_at and (not remaining or now + remaining > self.owned_until + 4)):
+            self.owned_until = 0
+
+    def duration(self, mode: Reading | None, now: float) -> int:
+        if now < self.retry_at or now - self.reported > MODE_MAX_AGE:
+            return 0
+        seconds = min(120, math.ceil(self.until - now))
+        if mode == "Override":
+            if not (self.owned_until > now and 0 < self.remaining <= 120):
+                return 0
+            if self.cancel and self.remaining > 1:
+                return 1
+            if seconds > 0 and seconds < self.remaining - 4:
+                return seconds
+            if self.remaining > 60 or seconds <= self.remaining + 4:
+                return 0
+        elif mode not in MODE_CODES or self.remaining:
+            return 0
+        return seconds if seconds >= 2 else 0
+
+    def sent(self, seconds: int, now: float) -> None:
+        self.owned_until = now + seconds
+        self.retry_at = now + 5
+        print(f"OVR requested {seconds}s, previous countdown {self.remaining}s", flush=True)
+
+
 class MeasurementRefresh:
     """One request at a time, with a fresh touchscreen handoff for each one."""
 
     def __init__(self, commands: dict[Register, int], limits: TargetSettings | None) -> None:
         # The MQTT thread adds commands. Only the serial loop removes them.
+        self.override = TimedOverride()
         self.commands = commands
         self.limits = limits
         self.next_target_read = float("inf")
@@ -586,6 +641,14 @@ class MeasurementRefresh:
     def schedule_target_read(self, now: float) -> None:
         if self.limits is not None:
             self.next_target_read = min(self.next_target_read, now + TARGET_REREAD_DELAY)
+
+    def request_override(self, now: float) -> None:
+        if self.locked or self.busy or self.commands or self.base_mode not in MODE_CODES:
+            return
+        if self.override.duration(self.mode, now):
+            self.for_targets = True
+            self.writes = [bytes.fromhex("40012204")]
+            self.start_reads((), now)
 
     def request_targets(self, now: float) -> None:
         """Write the oldest command, or read all targets. A target change also reads them first."""
@@ -701,6 +764,9 @@ class MeasurementRefresh:
             self.touch_pending = False
             if Register.BASE_MODE in decoded:
                 self.base_mode, self.base_mode_at = decoded[Register.BASE_MODE], now
+            remaining = decoded.get(Register.COUNTDOWN)
+            if remaining is not None:
+                self.override.observe(int(remaining), now)
             mode = decoded.get(Register.ACTIVE_MODE)
             if mode is not None:
                 if self.mode != mode:
@@ -772,6 +838,10 @@ class MeasurementRefresh:
                 return self.collect_sample()
             self.finish_refresh("No eligible handoff")
             return
+        timed = self.writes == [bytes.fromhex("40012204")]
+        if timed and (not self.override.duration(self.mode, now) or now - self.base_mode_at > MODE_MAX_AGE):
+            self.finish_refresh("Override request superseded")
+            return
         if self.writes and not self.pending and self.base_mode not in MODE_CODES:
             self.finish_refresh("Nothing changed; the ERV is in standby or its base mode is not known")
             return
@@ -793,6 +863,9 @@ class MeasurementRefresh:
             return
         if self.writes:
             payload = self.writes[0]
+            if timed:
+                seconds = self.override.duration(self.mode, now)
+                payload += seconds.to_bytes(4, "little") + bytes.fromhex("00200102")
             # MED must get its own time after a MAX write resets it.
             self.deadline = now + REFRESH_TIMEOUT
             self.status = "Writing settings"
@@ -809,6 +882,8 @@ class MeasurementRefresh:
         self.touch_reads = 0
         try:
             if os.write(fd, packet) == len(packet):
+                if timed:
+                    self.override.sent(int.from_bytes(payload[4:8], "little"), now)
                 return
         except OSError:
             pass
@@ -863,6 +938,8 @@ def main() -> None:
     requests: queue.Queue[bool] = queue.Queue(maxsize=1)
     commands: dict[Register, int] = {}
     connected = threading.Event()
+    overrides: deque[tuple[bytes, float, float]] = deque(maxlen=1)
+    topic = f"{device.topic}/override_until"
 
     def on_connect(
         client: mqtt.Client,
@@ -873,12 +950,16 @@ def main() -> None:
     ) -> None:
         publish_discovery(client, device, reason, poll_interval, probes_enabled, limits)
         if not reason.is_failure:
+            if settings.polling.timed_override and probes_enabled:
+                client.subscribe(topic, qos=0)
             connected.set()
 
     def on_message(_client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
         if message.retain:
             return
-        if message.topic == device.refresh_topic:
+        if message.topic == topic and settings.polling.timed_override:
+            overrides.append((message.payload, time.monotonic(), time.time()))
+        elif message.topic == device.refresh_topic:
             if message.payload == REFRESH_PAYLOAD.encode():
                 with suppress(queue.Full):
                     requests.put_nowait(True)
@@ -901,7 +982,7 @@ def main() -> None:
     attributes[4] = attributes[5] = termios.B38400
     termios.tcsetattr(fd, termios.TCSANOW, attributes)
     client.loop_start()
-    run_bridge(client, fd, device, probes_enabled, poll_interval, requests, connected, commands, limits)
+    run_bridge(client, fd, device, probes_enabled, poll_interval, requests, connected, commands, limits, overrides)
 
 
 class PublishedReading(msgspec.Struct, frozen=True):
@@ -919,6 +1000,7 @@ def run_bridge(
     connected: threading.Event,
     commands: dict[Register, int],
     limits: TargetSettings | None,
+    overrides: deque[tuple[bytes, float, float]] | None = None,
 ) -> None:
     buffer = bytearray()
     refresh = MeasurementRefresh(commands, limits)
@@ -936,6 +1018,9 @@ def run_bridge(
             raise RuntimeError("No valid Broan traffic in 30 seconds")
         if connected.is_set():
             connected.clear()
+            refresh.override.request(b"release", now, 0)
+            if overrides is not None:
+                overrides.clear()
             commands.clear()
             last_publish.clear()
             last_online = None
@@ -947,6 +1032,7 @@ def run_bridge(
         if scheduled:
             next_poll = now + poll_interval
         if not client.is_connected():
+            refresh.override.request(b"release", now, 0)
             # Do not apply an old command after a reconnect.
             commands.clear()
         manual = False
@@ -959,6 +1045,12 @@ def run_bridge(
             if scheduled:
                 print(f"Scheduled airflow and RPM: {refresh.status}", flush=True)
         if client.is_connected():
+            if overrides is not None and overrides:
+                try:
+                    refresh.override.request(*overrides.pop())
+                except ValueError as error:
+                    print(f"Override rejected: {error}", flush=True)
+            refresh.request_override(now)
             refresh.request_targets(now)
         sample = refresh.advance_refresh(fd, time.monotonic(), buffer) or sample
         if sample is not None and client.is_connected():
@@ -1026,7 +1118,7 @@ def run_bridge(
                         last_publish[register] = PublishedReading(now, value)
                 else:
                     changed_status = (
-                        register in MODE_OPTIONS or register is Register.WARNING
+                        register in MODE_OPTIONS or register in (Register.WARNING, Register.COUNTDOWN)
                     ) and value != previous_value
                     if (now - previous_time >= TELEMETRY_INTERVAL or changed_status) and client.publish(
                         device.reading_topic(key), str(value)

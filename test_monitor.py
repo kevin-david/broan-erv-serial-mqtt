@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from itertools import groupby
@@ -82,6 +83,9 @@ class SimulatedErv:
         return packet(0x13, 0x10, b"\x41" + payload[8:10] + payload[1:3])
 
     def apply_write(self, payload: bytes) -> None:
+        if payload.startswith(bytes.fromhex("40012204")):
+            self.mode = 5
+            return
         if payload[1:3].hex() == "0020":
             self.base_mode = payload[4]
             return
@@ -92,6 +96,49 @@ class SimulatedErv:
             # The B160E75RS resets MED by itself after a MAX write.
             for low, medium, high in (("0a50", "0622", "0e50"), ("0b50", "0822", "0f50")):
                 self.registers[medium] = self.registers[low] + 0.4 * (self.registers[high] - self.registers[low])
+
+
+class OverrideTest(unittest.TestCase):
+    def test_deadline_renewal_and_loss_of_heartbeat(self) -> None:
+        timer = monitor.TimedOverride()
+        timer.request(b"1800000120", 100, 1800000000)
+        timer.observe(0, 100)
+        self.assertEqual(timer.duration("MED", 100), 120)
+        timer.sent(120, 100)
+        timer.observe(60, 160)
+        self.assertEqual(timer.duration("Override", 160), 0)
+        timer.request(b"1800000180", 160, 1800000060)
+        self.assertEqual(timer.duration("Override", 160), 120)
+        timer.sent(120, 160)
+        timer.observe(0, 281)
+        self.assertEqual(timer.duration("MED", 281), 0)
+
+    def test_cancel_owned_only(self) -> None:
+        for value, expected in [(70, 1), (1200, 0), (4294966, 0), (0, 0)]:
+            timer = monitor.TimedOverride()
+            timer.sent(120, 100)
+            timer.observe(value, 150)
+            timer.request(b"off", 150, 0)
+            self.assertEqual(timer.duration("Override", 150), expected)
+            self.assertEqual(timer.duration("Override", 155), 0)
+            timer.request(b"release", 150, 0)
+            self.assertEqual(timer.duration("Override", 150), 0)
+
+    def test_bad_deadline_and_external_override(self) -> None:
+        timer = monitor.TimedOverride()
+        for invalid in (b"on", b"0", b"1800000000", b"1900000000"):
+            with self.assertRaises(ValueError):
+                timer.request(invalid, 100, 1800000000)
+        timer.request(b"1800000300", 100, 1800000000)
+        timer.observe(30, 101)
+        self.assertEqual(timer.duration("Override", 101), 0)
+        timer.observe(0, 130)
+        self.assertEqual(timer.duration("Idle", 130), 0)
+        self.assertEqual(timer.duration("MED", 135), 0)
+
+    def test_countdown(self) -> None:
+        frame = packet(0x12, 0x10, bytes.fromhex("21 03 30 04 36 89 41 00"))
+        self.assertEqual(monitor.decode_readings(frame), {monitor.Register.COUNTDOWN: 4294966})
 
 
 class EndToEndTest(unittest.TestCase):
@@ -274,6 +321,7 @@ class BusScenarioTest(unittest.TestCase):
         self.end = self.now
         self.erv = SimulatedErv()
         self.client = RecordingClient()
+        self.overrides: deque[tuple[bytes, float, float]] = deque(maxlen=1)
         self.commands: dict[monitor.Register, int] = {}
         self.requests: queue.Queue[bool] = queue.Queue(maxsize=1)
         self.connected = threading.Event()
@@ -364,6 +412,7 @@ class BusScenarioTest(unittest.TestCase):
                 self.connected,
                 self.commands,
                 LIMITS if writable else None,
+                self.overrides,
             )
 
     def times_read(self, register: monitor.Register) -> list[float]:
@@ -456,6 +505,26 @@ class BusScenarioTest(unittest.TestCase):
                     [self.erv.registers[key] for key in ("0622", "0822", "0e50", "0f50")], [70, 55, 106, 90]
                 )
                 self.assertEqual(self.erv.base_mode, 10 if disturb is choose_mode else 11)
+
+    def test_serial_override(self) -> None:
+        def report_timer(seconds: int) -> None:
+            self.events.append(
+                (self.now, lambda: packet(0x12, 0x10, bytes.fromhex("21033004") + seconds.to_bytes(4, "little")))
+            )
+
+        def start() -> None:
+            self.overrides.append((b"1800000120", self.now, 1800000000))
+            report_timer(0)
+
+        def stop() -> None:
+            report_timer(113)
+            self.overrides.append((b"off", self.now, 1800000007))
+
+        self.actions = [(3.0, start), (10.0, stop)]
+        self.run_loop(13)
+        self.assertEqual(
+            self.writes(), [bytes.fromhex("400122047800000000200102"), bytes.fromhex("400122040100000000200102")]
+        )
 
     def test_unsafe_changes_are_not_written(self) -> None:
         scenarios: tuple[tuple[str, dict[str, str], dict[str, float], dict[str, int]], ...] = (
