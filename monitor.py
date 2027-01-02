@@ -70,6 +70,10 @@ class DeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     def mode_topic(self) -> str:
         return f"{self.topic}/set_mode"
 
+    @property
+    def override_topic(self) -> str:
+        return f"{self.topic}/override_until"
+
     def discovery_topic(self, component: str, key: str) -> str:
         return f"homeassistant/{component}/{self.id}/{key}/config"
 
@@ -633,6 +637,7 @@ class MqttConnection:
 
 OVERRIDE_DURATION = "0122"
 MAX_OVERRIDE_SECONDS = 120
+CANCEL_SECONDS = 1  # The ERV returns to base mode when this short timer expires.
 RENEW_AT_SECONDS = 60
 TIMER_TOLERANCE_SECONDS = 4
 WRITE_SETTLE_SECONDS = 5
@@ -656,6 +661,11 @@ class TimedOverride:
         self.command = OverrideAction.RELEASE
         self.owned_until = 0
 
+    def touchscreen_takeover(self) -> None:
+        self.release()
+        # A zero reported before a touchscreen takeover cannot authorize a new start.
+        self.reported = float("-inf")
+
     def observe(self, remaining: int, now: float) -> None:
         self.remaining, self.reported = remaining, now
         drift = abs(now + remaining - self.owned_until)
@@ -670,17 +680,17 @@ class TimedOverride:
         if self.command is OverrideAction.RELEASE:
             return 0
         owned = mode == ActiveMode.OVERRIDE and self.owned_until > now
-        if self.command is OverrideAction.OFF:
-            return 1 if owned and self.remaining > 1 else 0
+        if self.command is OverrideAction.OFF or self.command.until <= now:
+            return CANCEL_SECONDS if owned and self.remaining > CANCEL_SECONDS else 0
         seconds = min(MAX_OVERRIDE_SECONDS, math.ceil(self.command.until - now))
         if owned:
-            if seconds > 0 and seconds < self.remaining - TIMER_TOLERANCE_SECONDS:
+            if seconds < self.remaining - TIMER_TOLERANCE_SECONDS:
                 return seconds
             if self.remaining > RENEW_AT_SECONDS or seconds <= self.remaining + TIMER_TOLERANCE_SECONDS:
                 return 0
         elif mode not in MODE_CODES or self.remaining:
             return 0
-        return seconds if seconds >= 2 else 0
+        return seconds if seconds > CANCEL_SECONDS else 0
 
     def sent(self, seconds: int, now: float) -> None:
         self.owned_until = now + seconds
@@ -894,10 +904,10 @@ class MeasurementRefresh:
                 if self.for_targets:
                     self.cancel_refresh("Targets changed on touchscreen; request canceled")
             elif register == OVERRIDE_DURATION:
-                self.override.release()
+                self.override.touchscreen_takeover()
             elif register == REQUESTED_MODE:
                 if payload[1:] == RequestedMode.OVERRIDE.field():
-                    self.override.release()
+                    self.override.touchscreen_takeover()
                 print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
                 # Drop only a mode change. MED must still be restored after a MAX write.
                 with self.connection.lock:
@@ -1069,6 +1079,8 @@ def main() -> None:
         parser.error("polling.interval_seconds must be 0 or at least 60")
     if poll_interval and not probes_enabled:
         parser.error("polling.interval_seconds requires polling.enabled")
+    if settings.polling.timed_override and not probes_enabled:
+        parser.error("polling.timed_override requires polling.enabled")
     limits = settings.writable_targets
     if limits is not None and not probes_enabled:
         parser.error("writable_targets requires polling.enabled")
@@ -1096,7 +1108,6 @@ def main() -> None:
     client.will_set(device.availability_topic, "offline", qos=1, retain=True)
     requests: queue.Queue[bool] = queue.Queue(maxsize=1)
     connection = MqttConnection()
-    topic = f"{device.topic}/override_until"
 
     def on_connect(
         client: mqtt.Client,
@@ -1107,8 +1118,8 @@ def main() -> None:
     ) -> None:
         publish_discovery(client, device, reason, poll_interval, probes_enabled, limits)
         if not reason.is_failure:
-            if settings.polling.timed_override and probes_enabled:
-                client.subscribe(topic, qos=0)
+            if settings.polling.timed_override:
+                client.subscribe(device.override_topic, qos=0)
             connection.connect()
 
     def on_disconnect(
@@ -1123,7 +1134,7 @@ def main() -> None:
     def on_message(_client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
         if message.retain:
             return
-        if message.topic == topic and settings.polling.timed_override:
+        if message.topic == device.override_topic and settings.polling.timed_override:
             try:
                 connection.receive_override(message.payload, time.monotonic(), time.time())
             except ValueError as error:
@@ -1200,8 +1211,10 @@ def run_bridge(
             refresh.override.release()
             # MQTT can report online before the next connection callback.
             with connection.lock:
-                if refresh.session is not None and refresh.session.settings.order:
-                    refresh.session.settings = PendingSettings()
+                if refresh.session is not None:
+                    refresh.session.pending = None
+                    if refresh.session.settings.order:
+                        refresh.session.settings = PendingSettings()
         manual = False
         if not refresh.busy and client.is_connected():
             with suppress(queue.Empty):

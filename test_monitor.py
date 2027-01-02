@@ -199,6 +199,10 @@ port = "{os.ttyname(serial_port)}"
                     writes.append(payload)
                 os.write(bus, erv.answer(payload))
 
+    def test_override_requires_polling(self) -> None:
+        bridge, _ = self.start_bridge(PASSIVE + "timed_override = true\n")
+        self.assertEqual(bridge.wait(timeout=3), 2)
+
     def test_home_assistant_controls_the_erv(self) -> None:
         erv = SimulatedErv()
         writes: list[bytes] = []
@@ -553,6 +557,63 @@ class BusScenarioTest(unittest.TestCase):
         self.assertEqual(self.writes(), [])
         self.assertEqual(len(self.times_read(monitor.Register.MIN_SUPPLY_TARGET)), 1)
 
+    def test_touchscreen_override_needs_new_countdown(self) -> None:
+        def takeover() -> None:
+            # The next active-mode report still shows the previous speed.
+            payload = bytes.fromhex("40 01 22 04 b0 04 00 00 00 20 01 02")
+            self.events.append((self.now, lambda: packet(0x10, 0x12, payload)))
+
+        self.actions = [
+            (2.7, lambda: self.countdown(0)),
+            (3, takeover),
+            (3.1, lambda: self.override_command(120)),
+            (3.7, lambda: self.countdown(1200)),
+        ]
+        self.run_loop(6)
+        self.assertEqual(self.writes(), [])
+
+    def test_shorter_deadline_during_settling(self) -> None:
+        for requested, expected in ((2, 1), (36, 30)):
+            with self.subTest(requested=requested):
+                self.setUp()
+                self.actions = [
+                    (3, self.demand),
+                    (4, lambda seconds=requested: self.override_command(seconds)),
+                    (10, lambda: self.countdown(113)),
+                ]
+                self.run_loop(13)
+                self.assertEqual(self.writes(), [monitor.override_write(120), monitor.override_write(expected)])
+
+    def test_relay_during_settling_ends_ownership(self) -> None:
+        self.actions = [
+            (3, self.demand),
+            (4, lambda: self.countdown(4294966)),
+            (10, lambda: self.countdown(113)),
+            (10, lambda: self.override_command(b"off")),
+        ]
+        self.run_loop(13)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_offline_discards_demand_before_callback(self) -> None:
+        def outage() -> None:
+            self.demand()
+            self.client.online = False
+
+        self.actions = [(3, outage), (4, lambda: setattr(self.client, "online", True)), (8, self.connection.connect)]
+        self.run_loop(12)
+        self.assertEqual(self.writes(), [])
+
+    def test_reconnect_does_not_renew_previous_timer(self) -> None:
+        self.actions = [
+            (3, lambda: self.override_command(300)),
+            (3, lambda: self.countdown(0)),
+            (10, self.connection.disconnect),
+            (11, self.connection.connect),
+            (63, lambda: self.countdown(60)),
+        ]
+        self.run_loop(66)
+        self.assertEqual(len(self.writes()), 1)
+
     def test_override_reconnect(self) -> None:
         def disconnect() -> None:
             self.demand()
@@ -598,11 +659,18 @@ class BusScenarioTest(unittest.TestCase):
             self.countdown(113)
             self.override_command(b"off")
 
-        self.actions = [(3, self.demand), (63, renew), (70, stop)]
+        self.actions = [
+            (3, self.demand),
+            (62, lambda: self.override_command(120)),
+            (62, lambda: self.countdown(61)),
+            (63, renew),
+            (70, stop),
+        ]
         self.run_loop(74)
         run = bytes.fromhex("40 01 22 04 78 00 00 00 00 20 01 02")
         cancel = bytes.fromhex("40 01 22 04 01 00 00 00 00 20 01 02")
         self.assertEqual(self.writes(), [run, run, cancel])
+        self.assertGreaterEqual([t for t, payload in self.sent if payload == run][1], 63)
 
     def test_override_yields_to_relay_or_release(self) -> None:
         for remaining, command, delay in (
