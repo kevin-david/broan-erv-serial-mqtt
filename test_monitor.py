@@ -698,6 +698,17 @@ class BusScenarioTest(unittest.TestCase):
                 self.assertEqual(len(self.writes()), 1)
                 self.assertEqual(self.published("override_timer")[-1], str(remaining))
 
+    def test_confirmed_timer_expires_with_clock_drift(self) -> None:
+        self.actions = [
+            (3, lambda: self.override_command(300)),
+            (3, lambda: self.countdown(0)),
+            (10, lambda: self.countdown(113)),
+            # No renewal opportunity before the timer expires a second early.
+            (122, self.expire_override),
+        ]
+        self.run_loop(127)
+        self.assertEqual(len(self.writes()), 2)
+
     def test_override_expires_without_new_demand(self) -> None:
         self.actions = [(3, self.demand), (63, lambda: self.countdown(60)), (124, self.expire_override)]
         self.run_loop(128)
