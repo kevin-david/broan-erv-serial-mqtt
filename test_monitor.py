@@ -99,6 +99,12 @@ class SimulatedErv:
 
 
 class OverrideTest(unittest.TestCase):
+    def test_override_deadline_at_one_day_limit(self) -> None:
+        deadline = monitor.parse_override(b"1800086400", now=100, epoch=1_800_000_000)
+        self.assertEqual(deadline, monitor.OverrideDeadline(until=86_500))
+        with self.assertRaises(ValueError):
+            monitor.parse_override(b"1800086401", now=100, epoch=1_800_000_000)
+
     def test_reject_invalid_or_expired_deadlines(self) -> None:
         for invalid in (b"on", b"0", b"1800000000", b"1900000000"):
             with self.assertRaises(ValueError):
