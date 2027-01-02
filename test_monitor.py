@@ -289,7 +289,7 @@ class BusScenarioTest(unittest.TestCase):
         self.end = self.now
         self.erv = SimulatedErv()
         self.client = RecordingClient()
-        self.commands: dict[monitor.Register, int] = {}
+        self.commands: monitor.SettingCommands = {}
         self.requests: queue.Queue[bool] = queue.Queue(maxsize=1)
         self.connection = monitor.MqttConnection()
         self.connection.connect()
@@ -428,6 +428,16 @@ class BusScenarioTest(unittest.TestCase):
         self.assertEqual([mode for mode, _ in groupby(self.published("base_mode"))], ["MED", "MIN", "MED"])
         statuses = self.published("probe_status")
         self.assertLess(statuses.index("Mode change not acknowledged"), statuses.index("Mode change accepted"))
+
+    def test_mode_waits_for_older_airflow_pair(self) -> None:
+        self.erv.registers.update({"0622": 63.4, "0822": 63.4})
+        self.actions = [
+            (3, self.set_target(med_supply_target="70")),
+            (3, self.set_mode("MIN")),
+            (3, self.set_target(med_exhaust_target="55")),
+        ]
+        self.run_loop(23)
+        self.assertEqual(self.writes(), [MED_WRITE, bytes.fromhex("40 00 20 01 09")])
 
     def test_airflow_changes_reach_the_erv(self) -> None:
         self.erv.registers.update({"0622": 63.4, "0822": 63.4})

@@ -20,6 +20,7 @@ from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from enum import Enum, IntEnum, StrEnum, auto
 from pathlib import Path
+from typing import NewType
 from urllib.parse import urlparse
 
 import msgspec
@@ -500,8 +501,12 @@ class TargetPlan(msgspec.Struct, frozen=True):
     expected: Measurements
 
 
+Cfm = NewType("Cfm", int)
+type SettingCommands = dict[Register, RequestedMode | Cfm]
+
+
 def queue_command(
-    commands: dict[Register, int], device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes
+    commands: SettingCommands, device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes
 ) -> None:
     if topic == device.mode_topic:
         mode = payload.decode()
@@ -512,7 +517,7 @@ def queue_command(
     register = {device.target_topic(key): register for key, register in TARGET_BY_KEY.items()}.get(topic)
     if register is None:
         raise ValueError(f"unknown target {topic}")
-    cfm = int(payload)
+    cfm = Cfm(int(payload))
     check_target_limits(limits, register, cfm)
     commands[register] = cfm
 
@@ -522,7 +527,7 @@ def check_target_limits(limits: TargetSettings, register: Register, cfm: float) 
         raise ValueError(f"{FIELDS[register].name} {cfm} is outside {limits.lowest_cfm}-{limits.highest_cfm} CFM")
 
 
-def plan_target_change(limits: TargetSettings, current: Measurements, changes: Measurements) -> TargetPlan:
+def plan_target_change(limits: TargetSettings, current: Measurements, changes: dict[Register, Cfm]) -> TargetPlan:
     """Plan the writes for one changed level."""
     desired = {register: float(value) for register, value in (current | changes).items()}
     for side in zip(*TARGET_PAIRS, strict=True):
@@ -655,9 +660,7 @@ class TimedOverride:
 class MeasurementRefresh:
     """One request at a time, with a fresh touchscreen handoff for each one."""
 
-    def __init__(
-        self, commands: dict[Register, int], limits: TargetSettings | None, connection: MqttConnection
-    ) -> None:
+    def __init__(self, commands: SettingCommands, limits: TargetSettings | None, connection: MqttConnection) -> None:
         self.connection = connection
         self.session: MqttSession | None = None
         self.override = TimedOverride()
@@ -677,7 +680,7 @@ class MeasurementRefresh:
         self.sent: float | None = None
         self.answered = False
         self.for_targets = False
-        self.changes: Measurements = {}
+        self.changes: dict[Register, Cfm] = {}
         self.target_writes: list[bytes] = []
         self.requested_mode: RequestedMode | None = None
         self.expected: Measurements = {}
@@ -770,14 +773,18 @@ class MeasurementRefresh:
             return
         self.for_targets = True
         waiting = list(self.commands)
-        mode_code = self.commands.pop(Register.BASE_MODE) if waiting[:1] == [Register.BASE_MODE] else None
-        for pair in TARGET_PAIRS:
-            if waiting and waiting[0] in pair:
-                self.changes = {register: self.commands.pop(register) for register in pair if register in waiting}
+        group = next((pair for pair in TARGET_PAIRS if waiting and waiting[0] in pair), waiting[:1])
+        for register in group:
+            if register not in waiting:
+                continue
+            match self.commands.pop(register):
+                case RequestedMode() as mode:
+                    self.requested_mode = mode
+                case cfm:
+                    self.changes[register] = cfm
         if not ready:
             self.finish_refresh("Nothing changed; the ERV is not in a running mode")
-        elif mode_code is not None:
-            self.requested_mode = RequestedMode(mode_code)
+        elif self.requested_mode is not None:
             self.start_reads((), now)
         else:
             self.next_target_read = now + TARGET_READ_INTERVAL
@@ -1063,7 +1070,7 @@ def main() -> None:
         client.tls_set()
     client.will_set(device.availability_topic, "offline", qos=1, retain=True)
     requests: queue.Queue[bool] = queue.Queue(maxsize=1)
-    commands: dict[Register, int] = {}
+    commands: SettingCommands = {}
     connection = MqttConnection()
     topic = f"{device.topic}/override_until"
 
@@ -1137,7 +1144,7 @@ def run_bridge(
     poll_interval: int,
     requests: queue.Queue[bool],
     connection: MqttConnection,
-    commands: dict[Register, int],
+    commands: SettingCommands,
     limits: TargetSettings | None,
 ) -> None:
     buffer = bytearray()
