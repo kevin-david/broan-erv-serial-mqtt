@@ -19,8 +19,8 @@ from unittest.mock import patch
 import msgspec
 import paho.mqtt.client as mqtt
 
-import monitor
-from broan_erv_bridge import bridge, bus, config, control, protocol
+from broan_erv_bridge import __main__ as bridge
+from broan_erv_bridge import bus, config, control, protocol
 from broan_erv_bridge.mqtt import MqttConnection
 
 ALWAYS = 1000
@@ -97,6 +97,24 @@ class SimulatedErv:
             # The B160E75RS resets MED by itself after a MAX write.
             for low, medium, high in (("0a50", "0622", "0e50"), ("0b50", "0822", "0f50")):
                 self.registers[medium] = self.registers[low] + 0.4 * (self.registers[high] - self.registers[low])
+
+
+class FrameTest(unittest.TestCase):
+    def test_only_standalone_commands_grant_a_handoff(self) -> None:
+        for release, take in (("04 00", "05"), ("04", "05 00"), ("", "05")):
+            controller = bus.BusController(None, MqttConnection())
+            controller.observe_frame(protocol.decode_frame(packet(0x10, 0x12, bytes.fromhex(release))), 1)
+            controller.observe_frame(protocol.decode_frame(packet(0x12, 0x10, bytes.fromhex(take))), 2)
+            self.assertIsNone(controller.handoff)
+
+    def test_truncated_reply_discards_prior_countdown_but_keeps_probe_address(self) -> None:
+        payload = bytes.fromhex("21 03 30 04 3c 00 00 00 07 20 04 05")
+        frame = protocol.decode_frame(packet(0x13, 0x10, payload))
+        self.assertEqual(frame.readings, {})
+        self.assertIsNone(frame.remaining_seconds)
+        controller = bus.BusController(None, MqttConnection())
+        controller.observe_frame(frame, 1)
+        self.assertTrue(controller.locked)
 
 
 class OverrideTest(unittest.TestCase):
@@ -179,7 +197,7 @@ model = "B160E75RS"
 port = "{os.ttyname(serial_port)}"
 {polling}"""
         )
-        process = subprocess.Popen([sys.executable, str(Path(monitor.__file__)), "--config", str(self.config)])
+        process = subprocess.Popen([sys.executable, "-m", "broan_erv_bridge", "--config", str(self.config)])
         self.addCleanup(stop_process, process)
         return process, master_fd
 
@@ -536,7 +554,7 @@ class BusScenarioTest(unittest.TestCase):
             (10, lambda: self.countdown(113)),
             (10, lambda: self.override_command(b"off")),
         ]
-        with patch.object(bus, "override_write", release_before_write):
+        with patch.object(protocol, "override_write", release_before_write):
             self.run_loop(13)
         self.assertEqual(len(self.writes()), 1)
 

@@ -1,6 +1,5 @@
 """Configure the Broan ERV serial-to-MQTT bridge."""
 
-import argparse
 import re
 import tomllib
 from pathlib import Path
@@ -95,44 +94,34 @@ class Broker(msgspec.Struct, frozen=True):
     tls: bool
 
 
-class Options(argparse.Namespace):
-    config: Path
-
-
-def load_settings() -> tuple[Settings, Broker]:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True, help="Bridge settings TOML file")
-    args = parser.parse_args(namespace=Options())
-    try:
-        with args.config.open("rb") as file:
-            settings = msgspec.convert(tomllib.load(file), type=Settings)
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError, msgspec.ValidationError) as error:
-        parser.error(f"cannot load settings from {args.config}: {error}")
+def load_settings(path: Path) -> tuple[Settings, Broker]:
+    with path.open("rb") as file:
+        settings = msgspec.convert(tomllib.load(file), type=Settings)
     poll_interval = settings.polling.interval_seconds
     probes_enabled = settings.polling.enabled
     if poll_interval != 0 and poll_interval < PROBE_COOLDOWN_SECONDS:
-        parser.error("polling.interval_seconds must be 0 or at least 60")
+        raise ValueError("polling.interval_seconds must be 0 or at least 60")
     if poll_interval and not probes_enabled:
-        parser.error("polling.interval_seconds requires polling.enabled")
+        raise ValueError("polling.interval_seconds requires polling.enabled")
     if settings.polling.timed_override and not probes_enabled:
-        parser.error("polling.timed_override requires polling.enabled")
+        raise ValueError("polling.timed_override requires polling.enabled")
     limits = settings.writable_targets
     if limits is not None and not probes_enabled:
-        parser.error("writable_targets requires polling.enabled")
+        raise ValueError("writable_targets requires polling.enabled")
     if limits is not None and not 0 < limits.lowest_cfm < limits.highest_cfm < MAX_SCALAR:
-        parser.error(f"writable_targets needs 0 < lowest_cfm < highest_cfm < {MAX_SCALAR}")
+        raise ValueError(f"writable_targets needs 0 < lowest_cfm < highest_cfm < {MAX_SCALAR}")
     try:
         broker = urlparse(settings.mqtt.url)
         host = broker.hostname
         port = broker.port or (8883 if broker.scheme == "mqtts" else 1883)
     except ValueError:
-        parser.error("cannot parse mqtt.url")
+        raise ValueError("cannot parse mqtt.url") from None
     if broker.scheme not in ("mqtt", "mqtts") or host is None:
-        parser.error("mqtt.url must use mqtt:// or mqtts:// and include a host")
+        raise ValueError("mqtt.url must use mqtt:// or mqtts:// and include a host")
     username, password = settings.mqtt.username, settings.mqtt.password
     if password is not None and not bool(username):
-        parser.error("mqtt.password requires mqtt.username")
+        raise ValueError("mqtt.password requires mqtt.username")
     device = settings.device
     if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", device.id) is None:
-        parser.error("device id must contain lowercase letters, digits, underscores or hyphens")
+        raise ValueError("device id must contain lowercase letters, digits, underscores or hyphens")
     return settings, Broker(host, port, tls=broker.scheme == "mqtts")

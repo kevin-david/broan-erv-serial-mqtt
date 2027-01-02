@@ -7,32 +7,19 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from enum import StrEnum
 
+from . import protocol
 from .config import PROBE_COOLDOWN_SECONDS, TargetSettings
 from .control import MODE_MAX_AGE, PendingSettings, TimedOverride, plan_target_change
 from .mqtt import MqttConnection, MqttSession
 from .protocol import (
-    FIELDS,
-    HEADER_SIZE,
-    MAX_TARGETS,
-    MED_TARGETS,
-    MODE_CODES,
-    OVERRIDE_DURATION,
-    PROBE_ORDER,
-    REQUESTED_MODE,
-    RUNNING_MODES,
-    TARGETS,
-    TRAILER_SIZE,
     Address,
     AirflowTargetsCfm,
     Command,
     DecodedFrame,
-    FrameIndex,
     Measurements,
     Reading,
     Register,
     RequestedMode,
-    override_write,
-    probe_packet,
 )
 
 
@@ -98,7 +85,9 @@ class BusController:
         return self.writing or bool(self.pending)
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
-        if any(self.sample.get(register) != self.expected[register] for register in MED_TARGETS if self.expected):
+        if any(
+            self.sample.get(register) != self.expected[register] for register in protocol.MED_TARGETS if self.expected
+        ):
             status = f"{status}; MED not verified"
         if self.for_targets:
             print(f"ERV settings: {status}", flush=True)
@@ -122,7 +111,7 @@ class BusController:
 
     def collect_sample(self) -> Measurements:
         sample = self.sample.copy()
-        missing = [FIELDS[register].key for register in PROBE_ORDER if register not in sample]
+        missing = [protocol.FIELDS[register].key for register in protocol.PROBE_ORDER if register not in sample]
         if missing:
             print(f"Refresh missing: {', '.join(sorted(missing))}", flush=True)
         if not missing:
@@ -157,13 +146,13 @@ class BusController:
                     self.session.settings = PendingSettings()
 
     def override_seconds(self, now: float) -> int:
-        if self.base_mode not in MODE_CODES or now - min(self.base_mode_at, self.mode_at) > MODE_MAX_AGE:
+        if self.base_mode not in protocol.MODE_CODES or now - min(self.base_mode_at, self.mode_at) > MODE_MAX_AGE:
             return 0
         return self.override.duration(self.mode, now)
 
     def request_settings(self, now: float) -> None:
         """Consume override updates even while waiting to send a previous request."""
-        ready = now - self.mode_at <= MODE_MAX_AGE and self.mode in RUNNING_MODES
+        ready = now - self.mode_at <= MODE_MAX_AGE and self.mode in protocol.RUNNING_MODES
         with self.connection.lock:
             session = self.session
             if session is None or session is not self.connection.session:
@@ -193,7 +182,7 @@ class BusController:
             self.start_reads((), now)
         else:
             self.next_target_read = now + TARGET_READ_INTERVAL
-            self.start_reads(TARGETS, now)
+            self.start_reads(protocol.TARGETS, now)
 
     def start_reads(self, registers: Iterable[Register], now: float) -> None:
         self.pending = list(registers)
@@ -213,7 +202,7 @@ class BusController:
                 status = "Targets differ from the requested values"
             else:
                 status = "Targets confirmed"
-        elif len(sample) != len(TARGETS):
+        elif len(sample) != len(protocol.TARGETS):
             status = "Targets not changed; current values incomplete" if self.changes_cfm else "Targets partly read"
         elif self.limits is None or not self.changes_cfm:
             status = "Targets read"
@@ -227,11 +216,11 @@ class BusController:
                     self.target_writes = plan.writes
                     self.expected = plan.expected
                     # Read all targets back, to find a reset of one that was not written.
-                    self.start_reads(TARGETS, now)
+                    self.start_reads(protocol.TARGETS, now)
                     return
                 status = "Targets already set"
         # Only a change gets an early new read. An unreadable register must not cause a fast loop.
-        if self.changes_cfm and len(sample) != len(TARGETS):
+        if self.changes_cfm and len(sample) != len(protocol.TARGETS):
             self.schedule_target_read(now)
         self.finish_refresh(status)
         return sample
@@ -241,35 +230,35 @@ class BusController:
             return
         if all(
             register in self.passive and now - self.passive[register][0] < PASSIVE_SAMPLE_MAX_AGE
-            for register in PROBE_ORDER
+            for register in protocol.PROBE_ORDER
         ):
             self.status = "Fresh touchscreen readings"
-            return {register: self.passive[register][1] for register in PROBE_ORDER}
+            return {register: self.passive[register][1] for register in protocol.PROBE_ORDER}
         elif now - self.last_sent < PROBE_COOLDOWN_SECONDS:
             self.status = RefreshStatus.COOLDOWN
-        elif now - self.mode_at > MODE_MAX_AGE or self.mode not in RUNNING_MODES:
+        elif now - self.mode_at > MODE_MAX_AGE or self.mode not in protocol.RUNNING_MODES:
             self.status = "Waiting for a running mode"
         else:
-            self.start_reads(PROBE_ORDER, now)
+            self.start_reads(protocol.PROBE_ORDER, now)
 
-    def observe_frame(self, frame: bytes, now: float, report: DecodedFrame) -> None:
-        decoded = report.readings
-        target, sender = frame[FrameIndex.TARGET : FrameIndex.SENDER + 1]
-        payload = frame[HEADER_SIZE:-TRAILER_SIZE]
+    def observe_frame(self, frame: DecodedFrame, now: float) -> None:
+        decoded = frame.readings
+        target, sender = frame.target, frame.sender
+        command = frame.command
         was_yielded = self.yielded
-        self.yielded = sender == Address.TOUCHSCREEN and target == Address.ERV and payload == bytes((Command.RELEASE,))
+        self.yielded = frame.from_touchscreen and command == Command.RELEASE
         self.handoff = None
         if (sender == Address.PROBE or target == Address.PROBE) and (
             self.sent is None or sender != Address.ERV or target != Address.PROBE
         ):
             self.locked = True
             self.finish_refresh("Locked: probe address in use")
-        if sender == Address.TOUCHSCREEN and target == Address.ERV and payload[:1] == bytes((Command.READ,)):
+        if frame.from_touchscreen and command == Command.READ:
             self.touch_pending = True
-        if sender == Address.TOUCHSCREEN and target == Address.ERV and payload[:1] == bytes((Command.WRITE,)):
-            register = payload[1:3].hex()
-            if register in TARGETS:
-                print(f"Touchscreen wrote airflow targets: {payload.hex(' ')}", flush=True)
+        if frame.from_touchscreen and command == Command.WRITE:
+            register = frame.write_register
+            if register in protocol.TARGETS:
+                print(f"Touchscreen wrote airflow targets: {frame.payload.hex(' ')}", flush=True)
                 self.schedule_target_read(now)
                 # Do not overwrite a choice made on the touchscreen with older values.
                 with self.connection.lock:
@@ -277,12 +266,12 @@ class BusController:
                         self.connection.session.settings = PendingSettings()
                 if self.for_targets:
                     self.cancel_refresh("Targets changed on touchscreen; request canceled")
-            elif register == OVERRIDE_DURATION:
+            elif register == protocol.OVERRIDE_DURATION:
                 self.override.touchscreen_takeover()
-            elif register == REQUESTED_MODE:
-                if payload[1:] == RequestedMode.OVERRIDE.field():
+            elif register == protocol.REQUESTED_MODE:
+                if frame.requests_override:
                     self.override.touchscreen_takeover()
-                print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
+                print(f"Touchscreen wrote mode: {frame.payload.hex(' ')}", flush=True)
                 # Drop only a mode change. MED must still be restored after a MAX write.
                 with self.connection.lock:
                     if self.connection.session is not None:
@@ -291,14 +280,14 @@ class BusController:
                 self.base_mode = None
                 if self.requested_mode is not None and self.sent is None:
                     self.finish_refresh("Mode changed on touchscreen; request canceled")
-        if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
+        if sender == Address.ERV and target == Address.TOUCHSCREEN and command == Command.REPLY:
             if self.touch_pending:
                 self.touch_reads += 1
             self.touch_pending = False
             if Register.BASE_MODE in decoded:
                 self.base_mode, self.base_mode_at = decoded[Register.BASE_MODE], now
-            if report.remaining_seconds is not None:
-                self.override.observe(report.remaining_seconds, now)
+            if frame.remaining_seconds is not None:
+                self.override.observe(frame.remaining_seconds, now)
             mode = decoded.get(Register.ACTIVE_MODE)
             if mode is not None:
                 if self.mode != mode:
@@ -308,7 +297,7 @@ class BusController:
                         self.cancel_refresh("Mode changed; refresh canceled")
                 self.mode, self.mode_at = mode, now
             for register, value in decoded.items():
-                if register in PROBE_ORDER:
+                if register in protocol.PROBE_ORDER:
                     self.passive[register] = (now, value)
         if (
             self.sent is not None
@@ -317,7 +306,7 @@ class BusController:
             and now - self.sent <= REPLY_TIMEOUT
         ):
             if self.writing:
-                self.answered = payload[:1] == bytes((Command.WRITE_ACK,))
+                self.answered = command == Command.WRITE_ACK
             elif self.pending[0] in decoded:
                 self.sample[self.pending[0]] = decoded[self.pending[0]]
                 self.answered = True
@@ -325,7 +314,7 @@ class BusController:
             was_yielded
             and sender == Address.ERV
             and target == Address.TOUCHSCREEN
-            and payload == bytes((Command.TAKE,))
+            and command == Command.TAKE
             and not self.touch_pending
         ):
             self.handoff = now
@@ -353,7 +342,7 @@ class BusController:
                         self.retry = register
                         self.pending.append(register)
                     elif register == self.retry and self.answered:
-                        print(f"Refresh recovered on retry: {FIELDS[register].key}", flush=True)
+                        print(f"Refresh recovered on retry: {protocol.FIELDS[register].key}", flush=True)
                 if self.pending:
                     self.status = "Waiting for handoff"
                 else:
@@ -375,14 +364,14 @@ class BusController:
             if not seconds:
                 self.finish_refresh("Override request superseded")
                 return
-        if self.requested_mode is not None and self.base_mode not in MODE_CODES:
+        if self.requested_mode is not None and self.base_mode not in protocol.MODE_CODES:
             self.finish_refresh("Nothing changed; the ERV is in standby or its base mode is not known")
             return
         # MED must be restored after a MAX write, even if the ERV is now idle.
-        restoring = len(self.target_writes) == 1 and not self.changes_cfm.keys().isdisjoint(MAX_TARGETS)
+        restoring = len(self.target_writes) == 1 and not self.changes_cfm.keys().isdisjoint(protocol.MAX_TARGETS)
         if (
             self.handoff is None
-            or (self.writing and not restoring and self.mode not in RUNNING_MODES)
+            or (self.writing and not restoring and self.mode not in protocol.RUNNING_MODES)
             or now - self.mode_at > MODE_MAX_AGE
             or self.touch_reads < RECOVERY_EXCHANGES
             or self.touch_pending
@@ -391,12 +380,12 @@ class BusController:
         ):
             return
         if self.requested_mode is not None:
-            payload = override_write(seconds) if seconds else bytes([Command.WRITE]) + self.requested_mode.field()
+            payload = protocol.override_write(seconds) if seconds else protocol.mode_write(self.requested_mode)
         elif self.target_writes:
             payload = self.target_writes[0]
         else:
-            payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
-        packet = probe_packet(payload)
+            payload = protocol.register_read(self.pending[0])
+        packet = protocol.probe_packet(payload)
         try:
             # MQTT can supersede a prepared override right up to the nonblocking write.
             with self.connection.lock if seconds else nullcontext():
@@ -419,7 +408,7 @@ class BusController:
                 self.deadline = now + REFRESH_TIMEOUT
                 self.status = "Writing settings"
             else:
-                self.status = f"Reading {FIELDS[self.pending[0]].key.replace('_', ' ')}"
+                self.status = f"Reading {protocol.FIELDS[self.pending[0]].key.replace('_', ' ')}"
             self.sent = now
             if not self.for_targets:
                 self.last_sent = now
