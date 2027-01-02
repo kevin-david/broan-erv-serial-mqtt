@@ -11,7 +11,6 @@ import select
 import struct
 import sys
 import termios
-import threading
 import time
 import tomllib
 import tty
@@ -19,7 +18,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from datetime import UTC, datetime
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum, StrEnum, auto
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -516,6 +515,45 @@ def plan_target_change(limits: TargetSettings, current: Measurements, changes: M
     return TargetPlan(writes, {**desired})
 
 
+class OverrideAction(Enum):
+    OFF = auto()
+    RELEASE = auto()
+
+
+class OverrideDeadline(msgspec.Struct, frozen=True):
+    until: float
+
+
+type OverrideCommand = OverrideDeadline | OverrideAction
+
+
+def parse_override(payload: bytes, now: float, epoch: float) -> OverrideCommand:
+    if payload == b"release":
+        return OverrideAction.RELEASE
+    if payload == b"off":
+        return OverrideAction.OFF
+    if re.fullmatch(rb"[0-9]{10}", payload) and 0 < (seconds := int(payload) - epoch) <= SECONDS_PER_DAY:
+        return OverrideDeadline(now + seconds)
+    raise ValueError("Expected a future Unix timestamp within one day, off or release")
+
+
+class MqttConnection:
+    """Each successful connection gets its own latest command slot."""
+
+    def __init__(self) -> None:
+        self.session: deque[OverrideCommand] | None = None
+
+    def connect(self) -> None:
+        self.session = deque(maxlen=1)
+
+    def disconnect(self) -> None:
+        self.session = None
+
+    def receive_override(self, payload: bytes, now: float, epoch: float) -> None:
+        if self.session is not None:
+            self.session.append(parse_override(payload, now, epoch))
+
+
 class TimedOverride:
     """Only control a timer we started. A relay or wall control can take over."""
 
@@ -525,16 +563,19 @@ class TimedOverride:
         self.reported = float("-inf")
         self.cancel = False
 
-    def request(self, payload: bytes, now: float, epoch: float) -> None:
-        if payload == b"release":
-            self.until = self.owned_until = 0
-        elif payload == b"off":
+    def release(self) -> None:
+        self.until = self.owned_until = 0
+        self.cancel = False
+
+    def request(self, command: OverrideCommand) -> None:
+        if command is OverrideAction.RELEASE:
+            self.release()
+        elif command is OverrideAction.OFF:
             self.until = 0
-        elif re.fullmatch(rb"[0-9]{10}", payload) and 0 < (seconds := int(payload) - epoch) <= SECONDS_PER_DAY:
-            self.until = now + seconds
+            self.cancel = True
         else:
-            raise ValueError("Expected a future Unix timestamp within one day, off or release")
-        self.cancel = payload == b"off"
+            self.until = command.until
+            self.cancel = False
 
     def observe(self, remaining: int, now: float) -> None:
         self.remaining, self.reported = remaining, now
@@ -937,8 +978,7 @@ def main() -> None:
     client.will_set(device.availability_topic, "offline", qos=1, retain=True)
     requests: queue.Queue[bool] = queue.Queue(maxsize=1)
     commands: dict[Register, int] = {}
-    connected = threading.Event()
-    overrides: deque[tuple[bytes, float, float]] = deque(maxlen=1)
+    connection = MqttConnection()
     topic = f"{device.topic}/override_until"
 
     def on_connect(
@@ -952,13 +992,25 @@ def main() -> None:
         if not reason.is_failure:
             if settings.polling.timed_override and probes_enabled:
                 client.subscribe(topic, qos=0)
-            connected.set()
+            connection.connect()
+
+    def on_disconnect(
+        _client: mqtt.Client,
+        _userdata: object,
+        _flags: mqtt.DisconnectFlags,
+        _reason: mqtt.ReasonCode,
+        _properties: mqtt.Properties | None,
+    ) -> None:
+        connection.disconnect()
 
     def on_message(_client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
         if message.retain:
             return
         if message.topic == topic and settings.polling.timed_override:
-            overrides.append((message.payload, time.monotonic(), time.time()))
+            try:
+                connection.receive_override(message.payload, time.monotonic(), time.time())
+            except ValueError as error:
+                print(f"Override rejected: {error}", flush=True)
         elif message.topic == device.refresh_topic:
             if message.payload == REFRESH_PAYLOAD.encode():
                 with suppress(queue.Full):
@@ -972,6 +1024,7 @@ def main() -> None:
     if probes_enabled:
         client.on_message = on_message
     client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
     client.connect_async(host, port)
     access = os.O_RDWR if probes_enabled else os.O_RDONLY
     fd = os.open(settings.serial.port, access | os.O_NOCTTY | os.O_NONBLOCK)
@@ -982,7 +1035,7 @@ def main() -> None:
     attributes[4] = attributes[5] = termios.B38400
     termios.tcsetattr(fd, termios.TCSANOW, attributes)
     client.loop_start()
-    run_bridge(client, fd, device, probes_enabled, poll_interval, requests, connected, commands, limits, overrides)
+    run_bridge(client, fd, device, probes_enabled, poll_interval, requests, connection, commands, limits)
 
 
 class PublishedReading(msgspec.Struct, frozen=True):
@@ -997,13 +1050,13 @@ def run_bridge(
     probes_enabled: bool,
     poll_interval: int,
     requests: queue.Queue[bool],
-    connected: threading.Event,
+    connection: MqttConnection,
     commands: dict[Register, int],
     limits: TargetSettings | None,
-    overrides: deque[tuple[bytes, float, float]] | None = None,
 ) -> None:
     buffer = bytearray()
     refresh = MeasurementRefresh(commands, limits)
+    session = None
     last_serial = last_wait = time.monotonic()
     next_poll = last_serial + PROBE_COOLDOWN_SECONDS if poll_interval else float("inf")
     last_publish: dict[Register, PublishedReading] = {}
@@ -1016,11 +1069,9 @@ def run_bridge(
                 print("Serial polling locked and bus silent; monitor stopped", file=sys.stderr, flush=True)
                 return
             raise RuntimeError("No valid Broan traffic in 30 seconds")
-        if connected.is_set():
-            connected.clear()
-            refresh.override.request(b"release", now, 0)
-            if overrides is not None:
-                overrides.clear()
+        if session is not connection.session:
+            session = connection.session
+            refresh.override.release()
             commands.clear()
             last_publish.clear()
             last_online = None
@@ -1032,7 +1083,7 @@ def run_bridge(
         if scheduled:
             next_poll = now + poll_interval
         if not client.is_connected():
-            refresh.override.request(b"release", now, 0)
+            refresh.override.release()
             # Do not apply an old command after a reconnect.
             commands.clear()
         manual = False
@@ -1045,12 +1096,10 @@ def run_bridge(
             if scheduled:
                 print(f"Scheduled airflow and RPM: {refresh.status}", flush=True)
         if client.is_connected():
-            if overrides is not None and overrides:
-                try:
-                    refresh.override.request(*overrides.pop())
-                except ValueError as error:
-                    print(f"Override rejected: {error}", flush=True)
-            refresh.request_override(now)
+            if session is not None and session is connection.session:
+                if session:
+                    refresh.override.request(session.pop())
+                refresh.request_override(now)
             refresh.request_targets(now)
         sample = refresh.advance_refresh(fd, time.monotonic(), buffer) or sample
         if sample is not None and client.is_connected():

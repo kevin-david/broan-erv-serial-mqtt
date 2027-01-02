@@ -9,7 +9,6 @@ import tempfile
 import threading
 import time
 import unittest
-from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from itertools import groupby
@@ -101,13 +100,13 @@ class SimulatedErv:
 class OverrideTest(unittest.TestCase):
     def test_deadline_renewal_and_loss_of_heartbeat(self) -> None:
         timer = monitor.TimedOverride()
-        timer.request(b"1800000120", 100, 1800000000)
+        timer.request(monitor.parse_override(b"1800000120", 100, 1800000000))
         timer.observe(0, 100)
         self.assertEqual(timer.duration("MED", 100), 120)
         timer.sent(120, 100)
         timer.observe(60, 160)
         self.assertEqual(timer.duration("Override", 160), 0)
-        timer.request(b"1800000180", 160, 1800000060)
+        timer.request(monitor.parse_override(b"1800000180", 160, 1800000060))
         self.assertEqual(timer.duration("Override", 160), 120)
         timer.sent(120, 160)
         timer.observe(0, 281)
@@ -118,18 +117,18 @@ class OverrideTest(unittest.TestCase):
             timer = monitor.TimedOverride()
             timer.sent(120, 100)
             timer.observe(value, 150)
-            timer.request(b"off", 150, 0)
+            timer.request(monitor.parse_override(b"off", 150, 0))
             self.assertEqual(timer.duration("Override", 150), expected)
             self.assertEqual(timer.duration("Override", 155), 0)
-            timer.request(b"release", 150, 0)
+            timer.request(monitor.parse_override(b"release", 150, 0))
             self.assertEqual(timer.duration("Override", 150), 0)
 
     def test_bad_deadline_and_external_override(self) -> None:
         timer = monitor.TimedOverride()
         for invalid in (b"on", b"0", b"1800000000", b"1900000000"):
             with self.assertRaises(ValueError):
-                timer.request(invalid, 100, 1800000000)
-        timer.request(b"1800000300", 100, 1800000000)
+                timer.request(monitor.parse_override(invalid, 100, 1800000000))
+        timer.request(monitor.parse_override(b"1800000300", 100, 1800000000))
         timer.observe(30, 101)
         self.assertEqual(timer.duration("Override", 101), 0)
         timer.observe(0, 130)
@@ -321,11 +320,10 @@ class BusScenarioTest(unittest.TestCase):
         self.end = self.now
         self.erv = SimulatedErv()
         self.client = RecordingClient()
-        self.overrides: deque[tuple[bytes, float, float]] = deque(maxlen=1)
         self.commands: dict[monitor.Register, int] = {}
         self.requests: queue.Queue[bool] = queue.Queue(maxsize=1)
-        self.connected = threading.Event()
-        self.connected.set()
+        self.connection = monitor.MqttConnection()
+        self.connection.connect()
         # Each message is built when the bridge reads it, from the state of the ERV at that time.
         self.events: list[tuple[float, Callable[[], bytes]]] = []
         self.next_cycle = self.now
@@ -409,10 +407,9 @@ class BusScenarioTest(unittest.TestCase):
                 True,
                 poll_interval,
                 self.requests,
-                self.connected,
+                self.connection,
                 self.commands,
                 LIMITS if writable else None,
-                self.overrides,
             )
 
     def times_read(self, register: monitor.Register) -> list[float]:
@@ -506,21 +503,40 @@ class BusScenarioTest(unittest.TestCase):
                 )
                 self.assertEqual(self.erv.base_mode, 10 if disturb is choose_mode else 11)
 
+    def countdown(self, seconds: int) -> None:
+        payload = bytes.fromhex("21 03 30 04") + seconds.to_bytes(4, "little")
+        self.events.append((self.now, lambda: packet(0x12, 0x10, payload)))
+
+    def demand(self) -> None:
+        self.connection.receive_override(b"1800000120", self.now, 1800000000)
+        self.countdown(0)
+
+    def test_override_reconnect(self) -> None:
+        def disconnect() -> None:
+            self.demand()
+            self.client.online = False
+            self.connection.disconnect()
+
+        def reconnect() -> None:
+            self.connection.connect()
+            self.demand()
+
+        self.actions = [(3, disconnect), (4, lambda: setattr(self.client, "online", True)), (8, reconnect)]
+        self.run_loop(12)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertGreaterEqual(next(t for t, payload in self.sent if payload[0] == 0x40), 8)
+
+    def test_override_after_connect(self) -> None:
+        self.actions = [(3, self.connection.connect), (3, self.demand)]
+        self.run_loop(7)
+        self.assertEqual(len(self.writes()), 1)
+
     def test_serial_override(self) -> None:
-        def report_timer(seconds: int) -> None:
-            self.events.append(
-                (self.now, lambda: packet(0x12, 0x10, bytes.fromhex("21033004") + seconds.to_bytes(4, "little")))
-            )
-
-        def start() -> None:
-            self.overrides.append((b"1800000120", self.now, 1800000000))
-            report_timer(0)
-
         def stop() -> None:
-            report_timer(113)
-            self.overrides.append((b"off", self.now, 1800000007))
+            self.countdown(113)
+            self.connection.receive_override(b"off", self.now, 1800000007)
 
-        self.actions = [(3.0, start), (10.0, stop)]
+        self.actions = [(3, self.demand), (10, stop)]
         self.run_loop(13)
         self.assertEqual(
             self.writes(), [bytes.fromhex("400122047800000000200102"), bytes.fromhex("400122040100000000200102")]
@@ -691,7 +707,7 @@ class BusScenarioTest(unittest.TestCase):
                     (3.2, lambda: self.requests.put(True)),
                     (3.3, set_online(False)),
                     (online_at, set_online(True)),
-                    (event_at, self.connected.set),
+                    (event_at, self.connection.connect),
                 ]
                 self.run_loop(60)
                 self.assertEqual((self.erv.registers["0822"], self.erv.registers["0f50"]), (59, 106))
@@ -709,7 +725,7 @@ class BusScenarioTest(unittest.TestCase):
         # The time starts at the last report, not at the last publication or connection.
         self.actions = [
             (9.0, self.stop_mode_reports),
-            (12.0, self.connected.set),
+            (12.0, self.connection.connect),
             (68.0, lambda: shown_before.extend(self.published("base_mode"))),
             (75.0, self.set_mode("MIN")),
         ]
