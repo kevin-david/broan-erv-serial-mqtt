@@ -203,9 +203,27 @@ FAN_SPEED = (Register.SUPPLY_FAN_SPEED, Register.EXHAUST_FAN_SPEED)
 # collision or repeated manual requests cannot turn into back-to-back probes.
 PROBE_COOLDOWN_SECONDS = 60
 POLL_EXPIRY_GRACE_SECONDS = 60
-MODE_CODES = {"MIN": 9, "MED": 11, "MAX": 10}
-RUNNING_MODES = frozenset((*MODE_CODES, "Override"))
-MODE = {0: "Idle", 1: "MIN", 2: "MAX", 3: "Turbo", 4: "MED", 5: "Override"}
+
+
+class ActiveMode(StrEnum):
+    IDLE = "Idle"
+    MIN = "MIN"
+    MAX = "MAX"
+    TURBO = "Turbo"
+    MED = "MED"
+    OVERRIDE = "Override"
+
+
+MODE_CODES = {ActiveMode.MIN.value: 9, ActiveMode.MED.value: 11, ActiveMode.MAX.value: 10}
+RUNNING_MODES = frozenset((*MODE_CODES, ActiveMode.OVERRIDE))
+MODE = {
+    0: ActiveMode.IDLE,
+    1: ActiveMode.MIN,
+    2: ActiveMode.MAX,
+    3: ActiveMode.TURBO,
+    4: ActiveMode.MED,
+    5: ActiveMode.OVERRIDE,
+}
 BASE_MODE = {1: "Standby", **{code: name for name, code in MODE_CODES.items()}}
 # The touchscreen mode is written here. The ERV reports the result as the base mode.
 REQUESTED_MODE = "0020"
@@ -554,6 +572,24 @@ class MqttConnection:
             self.session.append(parse_override(payload, now, epoch))
 
 
+class DeferredWrite(Enum):
+    OVERRIDE = auto()
+
+
+OVERRIDE_DURATION = "0122"
+OVERRIDE_MODE_CODE = 2
+MAX_OVERRIDE_SECONDS = 120
+RENEW_AT_SECONDS = 60
+TIMER_TOLERANCE_SECONDS = 4
+WRITE_SETTLE_SECONDS = 5
+
+
+def override_write(seconds: int) -> bytes:
+    duration = bytes.fromhex(OVERRIDE_DURATION) + bytes([SCALAR_SIZE]) + seconds.to_bytes(SCALAR_SIZE, "little")
+    mode = bytes.fromhex(REQUESTED_MODE) + bytes([1, OVERRIDE_MODE_CODE])
+    return bytes([Command.WRITE]) + duration + mode
+
+
 class TimedOverride:
     """Only control a timer we started. A relay or wall control can take over."""
 
@@ -579,21 +615,24 @@ class TimedOverride:
 
     def observe(self, remaining: int, now: float) -> None:
         self.remaining, self.reported = remaining, now
-        if remaining > 120 or (now >= self.retry_at and (not remaining or now + remaining > self.owned_until + 4)):
+        drift = abs(now + remaining - self.owned_until)
+        if remaining > MAX_OVERRIDE_SECONDS or (
+            now >= self.retry_at and (not remaining or drift > TIMER_TOLERANCE_SECONDS)
+        ):
             self.owned_until = 0
 
     def duration(self, mode: Reading | None, now: float) -> int:
-        if now < self.retry_at or now - self.reported > MODE_MAX_AGE:
+        if self.reported < self.retry_at or now - self.reported > MODE_MAX_AGE:
             return 0
-        seconds = min(120, math.ceil(self.until - now))
-        if mode == "Override":
-            if not (self.owned_until > now and 0 < self.remaining <= 120):
+        seconds = min(MAX_OVERRIDE_SECONDS, math.ceil(self.until - now))
+        if mode == ActiveMode.OVERRIDE:
+            if not (self.owned_until > now and 0 < self.remaining <= MAX_OVERRIDE_SECONDS):
                 return 0
             if self.cancel and self.remaining > 1:
                 return 1
-            if seconds > 0 and seconds < self.remaining - 4:
+            if seconds > 0 and seconds < self.remaining - TIMER_TOLERANCE_SECONDS:
                 return seconds
-            if self.remaining > 60 or seconds <= self.remaining + 4:
+            if self.remaining > RENEW_AT_SECONDS or seconds <= self.remaining + TIMER_TOLERANCE_SECONDS:
                 return 0
         elif mode not in MODE_CODES or self.remaining:
             return 0
@@ -601,7 +640,7 @@ class TimedOverride:
 
     def sent(self, seconds: int, now: float) -> None:
         self.owned_until = now + seconds
-        self.retry_at = now + 5
+        self.retry_at = now + WRITE_SETTLE_SECONDS
         print(f"OVR requested {seconds}s, previous countdown {self.remaining}s", flush=True)
 
 
@@ -627,7 +666,7 @@ class MeasurementRefresh:
         self.answered = False
         self.for_targets = False
         self.changes: Measurements = {}
-        self.writes: list[bytes] = []
+        self.writes: list[bytes | DeferredWrite] = []
         self.expected: Measurements = {}
         self.sample: Measurements = {}
         self.cancel_reason: str | None = None
@@ -688,7 +727,7 @@ class MeasurementRefresh:
             return
         if self.override.duration(self.mode, now):
             self.for_targets = True
-            self.writes = [bytes.fromhex("40012204")]
+            self.writes = [DeferredWrite.OVERRIDE]
             self.start_reads((), now)
 
     def request_targets(self, now: float) -> None:
@@ -742,7 +781,8 @@ class MeasurementRefresh:
                 status = f"Targets not changed; {error}"
             else:
                 if plan.writes:
-                    self.writes, self.expected = plan.writes, plan.expected
+                    self.writes.extend(plan.writes)
+                    self.expected = plan.expected
                     # Read all targets back, to find a reset of one that was not written.
                     self.start_reads(TARGETS, now)
                     return
@@ -791,7 +831,11 @@ class MeasurementRefresh:
                 self.commands.clear()
                 if self.for_targets:
                     self.cancel_refresh("Targets changed on touchscreen; request canceled")
+            elif register == OVERRIDE_DURATION:
+                self.override.release()
             elif register == REQUESTED_MODE:
+                if payload[3:] == bytes([1, OVERRIDE_MODE_CODE]):
+                    self.override.release()
                 print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
                 # Drop only a mode change. MED must still be restored after a MAX write.
                 self.commands.pop(Register.BASE_MODE, None)
@@ -879,10 +923,12 @@ class MeasurementRefresh:
                 return self.collect_sample()
             self.finish_refresh("No eligible handoff")
             return
-        timed = self.writes == [bytes.fromhex("40012204")]
-        if timed and (not self.override.duration(self.mode, now) or now - self.base_mode_at > MODE_MAX_AGE):
-            self.finish_refresh("Override request superseded")
-            return
+        seconds = 0
+        if self.writes and self.writes[0] is DeferredWrite.OVERRIDE:
+            seconds = self.override.duration(self.mode, now)
+            if not seconds or now - self.base_mode_at > MODE_MAX_AGE:
+                self.finish_refresh("Override request superseded")
+                return
         if self.writes and not self.pending and self.base_mode not in MODE_CODES:
             self.finish_refresh("Nothing changed; the ERV is in standby or its base mode is not known")
             return
@@ -903,10 +949,8 @@ class MeasurementRefresh:
         ):
             return
         if self.writes:
-            payload = self.writes[0]
-            if timed:
-                seconds = self.override.duration(self.mode, now)
-                payload += seconds.to_bytes(4, "little") + bytes.fromhex("00200102")
+            write = self.writes[0]
+            payload = override_write(seconds) if write is DeferredWrite.OVERRIDE else write
             # MED must get its own time after a MAX write resets it.
             self.deadline = now + REFRESH_TIMEOUT
             self.status = "Writing settings"
@@ -923,8 +967,8 @@ class MeasurementRefresh:
         self.touch_reads = 0
         try:
             if os.write(fd, packet) == len(packet):
-                if timed:
-                    self.override.sent(int.from_bytes(payload[4:8], "little"), now)
+                if seconds:
+                    self.override.sent(seconds, now)
                 return
         except OSError:
             pass
