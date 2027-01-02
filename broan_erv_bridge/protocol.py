@@ -53,8 +53,7 @@ TRAILER_SIZE = 2
 FRAME_OVERHEAD = HEADER_SIZE + TRAILER_SIZE
 COMMAND_SIZE = 1
 REGISTER_CODE_SIZE = 2
-REGISTER_LENGTH_SIZE = 1
-REGISTER_HEADER_SIZE = REGISTER_CODE_SIZE + REGISTER_LENGTH_SIZE
+REGISTER_HEADER = struct.Struct(f"<{REGISTER_CODE_SIZE}sB")
 SCALAR_SIZE = 4
 SECONDS_PER_DAY = 86400
 NO_WARNING = 0xFFFFFFFF
@@ -186,18 +185,9 @@ class DecodedFrame(msgspec.Struct):
     target: int
     sender: int
     payload: bytes
+    command: int | None
     readings: Measurements = {}
     remaining_seconds: int | None = None
-
-    @property
-    def command(self) -> int | None:
-        if not self.payload:
-            return None
-        command = self.payload[0]
-        # A handoff must be a standalone command.
-        if command in (Command.RELEASE, Command.TAKE) and len(self.payload) != COMMAND_SIZE:
-            return None
-        return command
 
     @property
     def from_touchscreen(self) -> bool:
@@ -214,24 +204,26 @@ class DecodedFrame(msgspec.Struct):
 
 def decode_frame(frame: bytes) -> DecodedFrame:
     payload = frame[HEADER_SIZE:-TRAILER_SIZE]
-    decoded = DecodedFrame(frame[FrameIndex.TARGET], frame[FrameIndex.SENDER], payload)
-    touchscreen_write = decoded.from_touchscreen and decoded.command == Command.WRITE
-    erv_reply = decoded.sender == Address.ERV and decoded.command == Command.REPLY
+    command = payload[0] if payload else None
+    # A handoff must be a standalone command.
+    if command in (Command.RELEASE, Command.TAKE) and len(payload) != COMMAND_SIZE:
+        command = None
+    decoded = DecodedFrame(frame[FrameIndex.TARGET], frame[FrameIndex.SENDER], payload, command)
+    touchscreen_write = decoded.from_touchscreen and command == Command.WRITE
+    erv_reply = decoded.sender == Address.ERV and command == Command.REPLY
     if not (touchscreen_write or erv_reply):
         return decoded
     cursor = COMMAND_SIZE
-    while cursor + REGISTER_HEADER_SIZE <= len(payload):
-        code_end = cursor + REGISTER_CODE_SIZE
-        register_code = payload[cursor:code_end].hex()
-        length = payload[code_end]
-        value_start = cursor + REGISTER_HEADER_SIZE
+    while cursor + REGISTER_HEADER.size <= len(payload):
+        register_code, length = REGISTER_HEADER.unpack_from(payload, cursor)
+        value_start = cursor + REGISTER_HEADER.size
         end = value_start + length
         if end > len(payload):
             break
         raw = payload[value_start:end]
         cursor = end
         try:
-            register = Register(register_code)
+            register = Register(register_code.hex())
         except ValueError:
             continue
         if (register in TOUCHSCREEN_READINGS) != touchscreen_write:

@@ -245,17 +245,18 @@ class BusController:
         decoded = frame.readings
         target, sender = frame.target, frame.sender
         command = frame.command
+        erv_to_probe = sender == Address.ERV and target == Address.PROBE
+        erv_to_touchscreen = sender == Address.ERV and target == Address.TOUCHSCREEN
+        from_touchscreen = frame.from_touchscreen
         was_yielded = self.yielded
-        self.yielded = frame.from_touchscreen and command == Command.RELEASE
+        self.yielded = from_touchscreen and command == Command.RELEASE
         self.handoff = None
-        if (sender == Address.PROBE or target == Address.PROBE) and (
-            self.sent is None or sender != Address.ERV or target != Address.PROBE
-        ):
+        if Address.PROBE in (sender, target) and (self.sent is None or not erv_to_probe):
             self.locked = True
             self.finish_refresh("Locked: probe address in use")
-        if frame.from_touchscreen and command == Command.READ:
+        if from_touchscreen and command == Command.READ:
             self.touch_pending = True
-        if frame.from_touchscreen and command == Command.WRITE:
+        if from_touchscreen and command == Command.WRITE:
             register = frame.write_register
             if register in protocol.TARGETS:
                 print(f"Touchscreen wrote airflow targets: {frame.payload.hex(' ')}", flush=True)
@@ -280,7 +281,7 @@ class BusController:
                 self.base_mode = None
                 if self.requested_mode is not None and self.sent is None:
                     self.finish_refresh("Mode changed on touchscreen; request canceled")
-        if sender == Address.ERV and target == Address.TOUCHSCREEN and command == Command.REPLY:
+        if erv_to_touchscreen and command == Command.REPLY:
             if self.touch_pending:
                 self.touch_reads += 1
             self.touch_pending = False
@@ -299,24 +300,13 @@ class BusController:
             for register, value in decoded.items():
                 if register in protocol.PROBE_ORDER:
                     self.passive[register] = (now, value)
-        if (
-            self.sent is not None
-            and sender == Address.ERV
-            and target == Address.PROBE
-            and now - self.sent <= REPLY_TIMEOUT
-        ):
+        if self.sent is not None and erv_to_probe and now - self.sent <= REPLY_TIMEOUT:
             if self.writing:
                 self.answered = command == Command.WRITE_ACK
             elif self.pending[0] in decoded:
                 self.sample[self.pending[0]] = decoded[self.pending[0]]
                 self.answered = True
-        if (
-            was_yielded
-            and sender == Address.ERV
-            and target == Address.TOUCHSCREEN
-            and command == Command.TAKE
-            and not self.touch_pending
-        ):
+        if was_yielded and erv_to_touchscreen and command == Command.TAKE and not self.touch_pending:
             self.handoff = now
 
     def advance_refresh(self, fd: int, now: float, buffer: bytearray) -> Measurements | None:
