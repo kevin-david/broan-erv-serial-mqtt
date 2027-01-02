@@ -196,6 +196,7 @@ class Register(StrEnum):
 
 
 type Measurements = dict[Register, Reading]
+type AirflowTargetsCfm = dict[Register, int]
 
 
 FAN_SPEED = (Register.SUPPLY_FAN_SPEED, Register.EXHAUST_FAN_SPEED)
@@ -511,7 +512,7 @@ def check_target_limits(limits: TargetSettings, register: Register, cfm: float) 
         raise ValueError(f"{FIELDS[register].name} {cfm} is outside {limits.lowest_cfm}-{limits.highest_cfm} CFM")
 
 
-def plan_target_change(limits: TargetSettings, current: Measurements, changes_cfm: dict[Register, int]) -> TargetPlan:
+def plan_target_change(limits: TargetSettings, current: Measurements, changes_cfm: AirflowTargetsCfm) -> TargetPlan:
     """Plan the writes for one changed level."""
     desired = {register: float(value) for register, value in (current | changes_cfm).items()}
     for side in zip(*TARGET_PAIRS, strict=True):
@@ -560,7 +561,7 @@ class PendingSettings:
 
     def __init__(self) -> None:
         self.mode: RequestedMode | None = None
-        self.targets_cfm: dict[Register, int] = {}
+        self.targets_cfm: AirflowTargetsCfm = {}
         self.order: list[Register] = []
 
     def queue(self, device: DeviceSettings, limits: TargetSettings, topic: str, payload: bytes) -> None:
@@ -587,7 +588,7 @@ class PendingSettings:
             self.mode = None
         return mode
 
-    def pop_airflow_pair(self) -> dict[Register, int]:
+    def pop_airflow_pair(self) -> AirflowTargetsCfm:
         pair = next(pair for pair in TARGET_PAIRS if self.order[0] in pair)
         changes = {reg: self.targets_cfm.pop(reg) for reg in pair if reg in self.targets_cfm}
         for register in changes:
@@ -708,7 +709,7 @@ class MeasurementRefresh:
         self.sent: float | None = None
         self.answered = False
         self.for_targets = False
-        self.changes_cfm: dict[Register, int] = {}
+        self.changes_cfm: AirflowTargetsCfm = {}
         self.target_writes: list[bytes] = []
         self.requested_mode: RequestedMode | None = None
         self.expected: Measurements = {}
