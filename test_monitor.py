@@ -650,6 +650,13 @@ class BusScenarioTest(unittest.TestCase):
                 self.run_loop(13)
                 self.assertEqual(len(self.writes()), 1)
 
+    def test_ignored_start_waits_for_fresh_demand(self) -> None:
+        self.actions = [(3, self.demand), (10, lambda: self.countdown(0)), (18, self.demand)]
+        with patch.object(self.erv, "apply_write", return_value=None):
+            self.run_loop(22)
+        self.assertEqual(len(self.writes()), 2)
+        self.assertGreaterEqual([t for t, payload in self.sent if payload[0] == 0x40][1], 18)
+
     def test_override_renewal_and_cancel(self) -> None:
         def renew() -> None:
             self.override_command(120)

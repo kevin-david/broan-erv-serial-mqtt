@@ -68,7 +68,7 @@ On the B160E75RS with VTTOUCHW and firmware 1.101.40, enable `timed_override = t
 
 The bridge writes the duration and OVR together. Each run lasts at most 120 seconds. With 60 seconds or less remaining it extends the timer if the deadline calls for it. Cancellation restarts the timer at one second. Check Active mode and Override timer (register `0330`) for the actual result. A held contact reports 4294966. After a disconnect or restart the bridge lets an existing override expire and waits for fresh demand.
 
-Keep the bridge and Home Assistant clocks in sync. The bridge uses its own clock to check the stop time. It starts OVR only when the base and active modes are both in MIN, MED or MAX and the timer reads zero. Starting, renewing and cancelling all require timer and mode reports no more than three seconds old. If a renewal or cancellation fails and the countdown no longer matches, the bridge yields control to avoid changing another controller's timer.
+Keep the bridge and Home Assistant clocks in sync. The bridge uses its own clock to check the stop time. It starts OVR only when the base and active modes are both in MIN, MED or MAX and the timer reads zero. If the timer still reads zero five seconds after a start, the bridge waits for a new MQTT request before trying again. Starting, renewing and cancelling all require timer and mode reports no more than three seconds old. If a renewal or cancellation fails and the countdown no longer matches, the bridge yields control to avoid changing another controller's timer.
 
 ## Platform support
 
