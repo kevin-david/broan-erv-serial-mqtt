@@ -11,12 +11,12 @@ import select
 import struct
 import sys
 import termios
+import threading
 import time
 import tomllib
 import tty
-from collections import deque
 from collections.abc import Iterable, Iterator
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from enum import Enum, IntEnum, StrEnum, auto
 from pathlib import Path
@@ -557,27 +557,31 @@ def parse_override(payload: bytes, now: float, epoch: float) -> OverrideCommand:
 
 class MqttSession:
     def __init__(self) -> None:
-        self.overrides: deque[OverrideCommand] = deque(maxlen=1)
+        self.pending: OverrideCommand | None = None
+        self.released = False
 
 
 class MqttConnection:
     def __init__(self) -> None:
         self.session: MqttSession | None = None
+        self.lock = threading.Lock()
 
     def connect(self) -> None:
-        self.session = MqttSession()
+        with self.lock:
+            self.session = MqttSession()
 
     def disconnect(self) -> None:
-        self.session = None
+        with self.lock:
+            self.session = None
 
     def receive_override(self, payload: bytes, now: float, epoch: float) -> None:
-        if self.session is not None:
-            command = parse_override(payload, now, epoch)
-            # Replace the slot so a later command cannot overwrite the release.
-            if command is OverrideAction.RELEASE:
-                self.session.overrides = deque(maxlen=1)
-            else:
-                self.session.overrides.append(command)
+        command = parse_override(payload, now, epoch)
+        with self.lock:
+            if self.session is not None:
+                # A later command may replace demand but cannot undo a release.
+                if command is OverrideAction.RELEASE:
+                    self.session.released = True
+                self.session.pending = command
 
 
 class DeferredWrite(Enum):
@@ -646,9 +650,13 @@ class TimedOverride:
 class MeasurementRefresh:
     """One request at a time, with a fresh touchscreen handoff for each one."""
 
-    def __init__(self, commands: dict[Register, int], limits: TargetSettings | None) -> None:
-        # The MQTT thread adds commands. Only the serial loop removes them.
+    def __init__(
+        self, commands: dict[Register, int], limits: TargetSettings | None, connection: MqttConnection
+    ) -> None:
+        self.connection = connection
+        self.session: MqttSession | None = None
         self.override = TimedOverride()
+        # The MQTT thread adds commands. Only the serial loop removes them.
         self.commands = commands
         self.limits = limits
         self.next_target_read = float("inf")
@@ -727,6 +735,16 @@ class MeasurementRefresh:
         return self.override.duration(self.mode, now)
 
     def request_override(self, now: float) -> None:
+        with self.connection.lock:
+            session = self.session
+            if session is None or session is not self.connection.session:
+                return
+            if session.released:
+                self.override.release()
+                session.released = False
+            if session.pending is not None:
+                self.override.command = session.pending
+                session.pending = None
         if not (self.locked or self.busy or self.commands) and self.override_seconds(now):
             self.for_targets = True
             self.writes = [DeferredWrite.OVERRIDE]
@@ -943,37 +961,48 @@ class MeasurementRefresh:
             or self.touch_reads < RECOVERY_EXCHANGES
             or self.touch_pending
             or buffer
-            or select.select([fd], [], [], 0)[0]
-            # Check the time last, so that a delay in the checks above counts.
-            or not HANDOFF_MIN_AGE
-            <= time.monotonic() - self.handoff
-            <= (WRITE_HANDOFF_MAX_AGE if self.writes else HANDOFF_MAX_AGE)
+            or time.monotonic() - self.handoff < HANDOFF_MIN_AGE
         ):
             return
         if self.writes:
             write = self.writes[0]
             payload = override_write(seconds) if write is DeferredWrite.OVERRIDE else write
-            # MED must get its own time after a MAX write resets it.
-            self.deadline = now + REFRESH_TIMEOUT
-            self.status = "Writing settings"
         else:
             payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
-            self.status = f"Reading {FIELDS[self.pending[0]].key.replace('_', ' ')}"
         request = bytes((FrameMarker.SYNC, Address.ERV, Address.PROBE, FrameMarker.SYNC, len(payload))) + payload
         packet = request + bytes(((1 - sum(request)) & BYTE_MASK, FrameMarker.END))
-        self.sent = now
-        if not self.for_targets:
-            self.last_sent = now
-        self.answered = False
-        self.handoff = None
-        self.touch_reads = 0
         try:
-            if os.write(fd, packet) == len(packet):
-                if seconds:
-                    self.override.sent(seconds, now)
-                return
+            # MQTT can supersede a prepared override right up to the nonblocking write.
+            with self.connection.lock if seconds else nullcontext():
+                if seconds and (
+                    self.session is None
+                    or self.session is not self.connection.session
+                    or self.session.pending is not None
+                ):
+                    return
+                # Include time spent waiting for the lock in the handoff window.
+                max_age = WRITE_HANDOFF_MAX_AGE if self.writes else HANDOFF_MAX_AGE
+                if select.select([fd], [], [], 0)[0] or time.monotonic() - self.handoff > max_age:
+                    return
+                written = os.write(fd, packet)
         except OSError:
-            pass
+            written = 0
+        if written == len(packet):
+            if self.writes:
+                # MED must get its own time after a MAX write resets it.
+                self.deadline = now + REFRESH_TIMEOUT
+                self.status = "Writing settings"
+            else:
+                self.status = f"Reading {FIELDS[self.pending[0]].key.replace('_', ' ')}"
+            self.sent = now
+            if not self.for_targets:
+                self.last_sent = now
+            self.answered = False
+            self.handoff = None
+            self.touch_reads = 0
+            if seconds:
+                self.override.sent(seconds, now)
+            return
         self.locked = True
         self.finish_refresh("Locked: serial write failed")
 
@@ -1101,9 +1130,7 @@ def run_bridge(
     limits: TargetSettings | None,
 ) -> None:
     buffer = bytearray()
-    refresh = MeasurementRefresh(commands, limits)
-    session = None
-    overrides = None
+    refresh = MeasurementRefresh(commands, limits, connection)
     last_serial = last_wait = time.monotonic()
     next_poll = last_serial + PROBE_COOLDOWN_SECONDS if poll_interval else float("inf")
     last_publish: dict[Register, PublishedReading] = {}
@@ -1116,8 +1143,8 @@ def run_bridge(
                 print("Serial polling locked and bus silent; monitor stopped", file=sys.stderr, flush=True)
                 return
             raise RuntimeError("No valid Broan traffic in 30 seconds")
-        if session is not connection.session:
-            session = connection.session
+        if refresh.session is not connection.session:
+            refresh.session = connection.session
             refresh.override.release()
             commands.clear()
             last_publish.clear()
@@ -1143,13 +1170,7 @@ def run_bridge(
             if scheduled:
                 print(f"Scheduled airflow and RPM: {refresh.status}", flush=True)
         if client.is_connected():
-            if session is not None and session is connection.session:
-                if overrides is not session.overrides:
-                    overrides = session.overrides
-                    refresh.override.release()
-                if overrides:
-                    refresh.override.command = overrides.pop()
-                refresh.request_override(now)
+            refresh.request_override(now)
             refresh.request_targets(now)
         sample = refresh.advance_refresh(fd, time.monotonic(), buffer) or sample
         if sample is not None and client.is_connected():
@@ -1216,6 +1237,7 @@ def run_bridge(
                     ).rc == mqtt.MQTT_ERR_SUCCESS:
                         last_publish[register] = PublishedReading(now, value)
                 else:
+                    # Publish each timer change so a one-second cancellation is visible in Home Assistant.
                     changed_status = (
                         register in MODE_OPTIONS or register in (Register.WARNING, Register.COUNTDOWN)
                     ) and value != previous_value

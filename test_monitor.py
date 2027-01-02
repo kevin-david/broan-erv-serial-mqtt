@@ -493,6 +493,24 @@ class BusScenarioTest(unittest.TestCase):
         self.erv.mode = 4
         self.countdown(0)
 
+    def test_release_during_final_override_handoff(self) -> None:
+        encode = monitor.override_write
+
+        def release_before_write(seconds: int) -> bytes:
+            payload = encode(seconds)
+            if seconds == 1:
+                self.override_command(b"release")
+            return payload
+
+        self.actions = [
+            (3, self.demand),
+            (10, lambda: self.countdown(113)),
+            (10, lambda: self.override_command(b"off")),
+        ]
+        with patch.object(monitor, "override_write", release_before_write):
+            self.run_loop(13)
+        self.assertEqual(len(self.writes()), 1)
+
     def test_release_then_renew_in_same_bus_cycle(self) -> None:
         def renew() -> None:
             self.countdown(60)
