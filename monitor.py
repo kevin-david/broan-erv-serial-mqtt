@@ -29,6 +29,10 @@ import paho.mqtt.client as mqtt
 type Reading = str | int | float
 
 
+class CountdownSeconds(int):
+    """Unsigned seconds reported by the ERV override timer."""
+
+
 class RegisterField(msgspec.Struct, frozen=True):
     name: str
     key: str
@@ -470,7 +474,7 @@ def decode_readings(frame: bytes) -> Measurements:
             code = int.from_bytes(raw, "little")
             value = MODE_OPTIONS[register].get(code, "Unknown")
         elif register == Register.COUNTDOWN and length == SCALAR_SIZE:
-            value = int.from_bytes(raw, "little")
+            value = CountdownSeconds.from_bytes(raw, "little")
         elif register in (Register.FILTER_LIFE, Register.UPTIME, Register.WARNING) and length == SCALAR_SIZE:
             count = int.from_bytes(raw, "little")
             if register == Register.FILTER_LIFE:
@@ -625,7 +629,7 @@ class TimedOverride:
         self.command = OverrideAction.RELEASE
         self.owned_until = 0
 
-    def observe(self, remaining: int, now: float) -> None:
+    def observe(self, remaining: CountdownSeconds, now: float) -> None:
         self.remaining, self.reported = remaining, now
         drift = abs(now + remaining - self.owned_until)
         if remaining > MAX_OVERRIDE_SECONDS or (
@@ -887,9 +891,11 @@ class MeasurementRefresh:
             self.touch_pending = False
             if Register.BASE_MODE in decoded:
                 self.base_mode, self.base_mode_at = decoded[Register.BASE_MODE], now
-            remaining = decoded.get(Register.COUNTDOWN)
-            if remaining is not None:
-                self.override.observe(int(remaining), now)
+            match decoded.get(Register.COUNTDOWN):
+                case CountdownSeconds() as remaining:
+                    self.override.observe(remaining, now)
+                case _:
+                    pass
             mode = decoded.get(Register.ACTIVE_MODE)
             if mode is not None:
                 if self.mode != mode:
