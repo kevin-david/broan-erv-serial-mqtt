@@ -1,7 +1,7 @@
 [project]
-name = "erv-monitor"
+name = "broan-erv-bridge"
 version = "0.1.0"
-description = "Broan ERV serial-to-MQTT monitor"
+description = "Broan ERV serial-to-MQTT bridge"
 requires-python = ">=3.13"
 dependencies = [
     "msgspec>=0.23.0",

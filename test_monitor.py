@@ -1,6 +1,5 @@
 import os
 import pty
-import queue
 import socket
 import struct
 import subprocess
@@ -21,10 +20,12 @@ import msgspec
 import paho.mqtt.client as mqtt
 
 import monitor
+from broan_erv_bridge import bridge, bus, config, control, protocol
+from broan_erv_bridge.mqtt import MqttConnection
 
 ALWAYS = 1000
-DEVICE = monitor.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
-LIMITS = monitor.TargetSettings(35, 106)
+DEVICE = config.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
+LIMITS = config.TargetSettings(35, 106)
 MED_WRITE = bytes.fromhex("40 06 22 04 00 00 8c 42 08 22 04 00 00 5c 42")
 CONTROLS = """
 [polling]
@@ -100,15 +101,15 @@ class SimulatedErv:
 
 class OverrideTest(unittest.TestCase):
     def test_override_deadline_at_one_day_limit(self) -> None:
-        deadline = monitor.parse_override(b"1800086400", now=100, epoch=1_800_000_000)
-        self.assertEqual(deadline, monitor.OverrideDeadline(until=86_500))
+        deadline = control.parse_override(b"1800086400", now=100, epoch=1_800_000_000)
+        self.assertEqual(deadline, control.OverrideDeadline(until=86_500))
         with self.assertRaises(ValueError):
-            monitor.parse_override(b"1800086401", now=100, epoch=1_800_000_000)
+            control.parse_override(b"1800086401", now=100, epoch=1_800_000_000)
 
     def test_reject_invalid_or_expired_deadlines(self) -> None:
         for invalid in (b"on", b"0", b"1800000000", b"1900000000"):
             with self.assertRaises(ValueError):
-                monitor.parse_override(invalid, 100, 1800000000)
+                control.parse_override(invalid, 100, 1800000000)
 
 
 class EndToEndTest(unittest.TestCase):
@@ -162,8 +163,8 @@ class EndToEndTest(unittest.TestCase):
 
     def start_bridge(self, polling: str) -> tuple[subprocess.Popen[bytes], int]:
         """Return the program and the other end of its serial port."""
-        bus, serial_port = pty.openpty()
-        self.addCleanup(os.close, bus)
+        master_fd, serial_port = pty.openpty()
+        self.addCleanup(os.close, master_fd)
         self.addCleanup(os.close, serial_port)
         self.config.write_text(
             f"""
@@ -178,37 +179,37 @@ model = "B160E75RS"
 port = "{os.ttyname(serial_port)}"
 {polling}"""
         )
-        bridge = subprocess.Popen([sys.executable, str(Path(monitor.__file__)), "--config", str(self.config)])
-        self.addCleanup(stop_process, bridge)
-        return bridge, bus
+        process = subprocess.Popen([sys.executable, str(Path(monitor.__file__)), "--config", str(self.config)])
+        self.addCleanup(stop_process, process)
+        return process, master_fd
 
-    def run_bus(self, bus: int, erv: SimulatedErv, writes: list[bytes], stop: threading.Event) -> None:
+    def run_bus(self, master_fd: int, erv: SimulatedErv, writes: list[bytes], stop: threading.Event) -> None:
         buffer = bytearray()
-        os.set_blocking(bus, False)
+        os.set_blocking(master_fd, False)
         while not stop.is_set():
             for _ in range(2):
-                os.write(bus, erv.exchange())
+                os.write(master_fd, erv.exchange())
                 time.sleep(0.01)
-            os.write(bus, packet(0x12, 0x10, bytes.fromhex("21 03 30 04 00 00 00 00")) + erv.handoff())
+            os.write(master_fd, packet(0x12, 0x10, bytes.fromhex("21 03 30 04 00 00 00 00")) + erv.handoff())
             time.sleep(0.012)
             with suppress(BlockingIOError):
-                buffer.extend(os.read(bus, 4096))
-            for frame in monitor.extract_frames(buffer):
+                buffer.extend(os.read(master_fd, 4096))
+            for frame in protocol.extract_frames(buffer):
                 payload = frame[5:-2]
                 if payload[0] == 0x40:
                     writes.append(payload)
-                os.write(bus, erv.answer(payload))
+                os.write(master_fd, erv.answer(payload))
 
     def test_override_requires_polling(self) -> None:
-        bridge, _ = self.start_bridge(PASSIVE + "timed_override = true\n")
-        self.assertEqual(bridge.wait(timeout=3), 2)
+        process, _ = self.start_bridge(PASSIVE + "timed_override = true\n")
+        self.assertEqual(process.wait(timeout=3), 2)
 
     def test_home_assistant_controls_the_erv(self) -> None:
         erv = SimulatedErv()
         writes: list[bytes] = []
         stop = threading.Event()
-        bridge, bus = self.start_bridge(CONTROLS)
-        traffic = threading.Thread(target=self.run_bus, args=(bus, erv, writes, stop))
+        process, master_fd = self.start_bridge(CONTROLS)
+        traffic = threading.Thread(target=self.run_bus, args=(master_fd, erv, writes, stop))
         traffic.start()
         self.addCleanup(traffic.join)
         self.addCleanup(stop.set)
@@ -232,19 +233,19 @@ port = "{os.ttyname(serial_port)}"
         self.assertEqual(writes[-1], bytes.fromhex("40 01 22 04 78 00 00 00 00 20 01 02"))
 
         # Without the table, the controls go away and the targets are read-only sensors.
-        stop_process(bridge)
+        stop_process(process)
         self.received.clear()
-        _, bus = self.start_bridge(PASSIVE)
+        _, master_fd = self.start_bridge(PASSIVE)
         self.assertNotIn("command_topic", self.discovery("sensor", "med_exhaust_target"))
-        for control in ("select/attic/mode", "number/attic/med_exhaust_target", "button/attic/refresh_airflow"):
-            self.wait_for(lambda topic=f"homeassistant/{control}/config": self.latest(topic) == b"")
+        for component in ("select/attic/mode", "number/attic/med_exhaust_target", "button/attic/refresh_airflow"):
+            self.wait_for(lambda topic=f"homeassistant/{component}/config": self.latest(topic) == b"")
 
         power = self.discovery("sensor", "power_draw")
         self.assertEqual(power["unit_of_measurement"], "W")
         corrupt = reading(0x12, "2350", 999)[:-1] + b"\x02"
         incomplete = packet(0x12, 0x10, reading(0x12, "2350", 88)[5:-2] + b"\x05\x10")
         captured = bytes.fromhex("01 12 10 01 08 21 23 50 04 17 39 96 42 15 04")
-        os.write(bus, corrupt + incomplete + reading(0x12, "2350", -1) + captured)
+        os.write(master_fd, corrupt + incomplete + reading(0x12, "2350", -1) + captured)
         self.wait_for(lambda: self.latest(str(power["state_topic"])) is not None)
         self.assertEqual(self.latest(str(power["state_topic"])), b"75.11")
 
@@ -299,8 +300,7 @@ class BusScenarioTest(unittest.TestCase):
         self.end = self.now
         self.erv = SimulatedErv()
         self.client = RecordingClient()
-        self.requests: queue.Queue[bool] = queue.Queue(maxsize=1)
-        self.connection = monitor.MqttConnection()
+        self.connection = MqttConnection()
         self.connection.connect()
         # Each message is built when the bridge reads it, from the state of the ERV at that time.
         self.events: list[tuple[float, Callable[[], bytes]]] = []
@@ -373,23 +373,24 @@ class BusScenarioTest(unittest.TestCase):
     def run_loop(self, seconds: float, *, poll_interval: int = 0, writable: bool = True) -> None:
         self.end = self.start + seconds
         with (
-            patch.object(monitor, "time", SimpleNamespace(monotonic=lambda: self.now)),
-            patch.object(monitor, "select", SimpleNamespace(select=self.fake_select)),
-            patch.object(monitor, "os", SimpleNamespace(read=self.fake_read, write=self.fake_write)),
+            patch.object(bridge, "time", SimpleNamespace(monotonic=lambda: self.now)),
+            patch.object(bus, "time", SimpleNamespace(monotonic=lambda: self.now)),
+            patch.object(bridge, "select", SimpleNamespace(select=self.fake_select)),
+            patch.object(bus, "select", SimpleNamespace(select=self.fake_select)),
+            patch.object(bridge, "os", SimpleNamespace(read=self.fake_read, write=self.fake_write)),
+            patch.object(bus, "os", SimpleNamespace(read=self.fake_read, write=self.fake_write)),
             self.assertRaises(LoopStopped),
         ):
-            monitor.run_bridge(
+            bridge.run_bridge(
                 self.client,
                 0,
                 DEVICE,
-                True,
-                poll_interval,
-                self.requests,
+                config.PollingSettings(enabled=True, interval_seconds=poll_interval),
                 self.connection,
                 LIMITS if writable else None,
             )
 
-    def times_read(self, register: monitor.Register) -> list[float]:
+    def times_read(self, register: protocol.Register) -> list[float]:
         return [when for when, payload in self.sent if payload == b"\x20" + bytes.fromhex(register)]
 
     def writes(self) -> list[bytes]:
@@ -402,7 +403,7 @@ class BusScenarioTest(unittest.TestCase):
         """Return the values that Home Assistant shows, from MIN supply to MAX exhaust."""
         return [
             msgspec.json.decode(self.published(key)[-1], type=dict[str, object])["value"]
-            for key in monitor.TARGET_BY_KEY
+            for key in protocol.TARGET_BY_KEY
         ]
 
     def set_target(self, **targets: str) -> Callable[[], None]:
@@ -479,7 +480,7 @@ class BusScenarioTest(unittest.TestCase):
 
     def test_med_is_restored_after_a_max_change_in_spite_of_a_disturbance(self) -> None:
         def block_handoffs() -> None:
-            self.no_handoff_until = self.now + monitor.REFRESH_TIMEOUT
+            self.no_handoff_until = self.now + bus.REFRESH_TIMEOUT
 
         def stop_fans() -> None:
             self.erv.mode = 0
@@ -488,7 +489,7 @@ class BusScenarioTest(unittest.TestCase):
             self.set_mode("MIN")()
             self.actions.append((self.now - self.start + 0.03, self.touch(bytes.fromhex("40 00 20 01 0a"))))
 
-        reads = len(monitor.TARGETS)
+        reads = len(protocol.TARGETS)
         for disturb, at_request in ((block_handoffs, reads), (stop_fans, reads + 1), (choose_mode, reads + 1)):
             with self.subTest(disturb.__name__):
                 self.setUp()
@@ -522,7 +523,7 @@ class BusScenarioTest(unittest.TestCase):
         self.countdown(0)
 
     def test_release_during_final_override_handoff(self) -> None:
-        encode = monitor.override_write
+        encode = protocol.override_write
 
         def release_before_write(seconds: int) -> bytes:
             payload = encode(seconds)
@@ -535,7 +536,7 @@ class BusScenarioTest(unittest.TestCase):
             (10, lambda: self.countdown(113)),
             (10, lambda: self.override_command(b"off")),
         ]
-        with patch.object(monitor, "override_write", release_before_write):
+        with patch.object(bus, "override_write", release_before_write):
             self.run_loop(13)
         self.assertEqual(len(self.writes()), 1)
 
@@ -555,7 +556,7 @@ class BusScenarioTest(unittest.TestCase):
         self.actions.extend((i, lambda: self.countdown(0)) for i in range(16, 40))
         self.run_loop(40)
         self.assertEqual(self.writes(), [])
-        self.assertEqual(len(self.times_read(monitor.Register.MIN_SUPPLY_TARGET)), 1)
+        self.assertEqual(len(self.times_read(protocol.Register.MIN_SUPPLY_TARGET)), 1)
 
     def test_touchscreen_override_needs_new_countdown(self) -> None:
         def takeover() -> None:
@@ -582,7 +583,7 @@ class BusScenarioTest(unittest.TestCase):
                     (10, lambda: self.countdown(113)),
                 ]
                 self.run_loop(13)
-                self.assertEqual(self.writes(), [monitor.override_write(120), monitor.override_write(expected)])
+                self.assertEqual(self.writes(), [protocol.override_write(120), protocol.override_write(expected)])
 
     def test_relay_during_settling_ends_ownership(self) -> None:
         self.actions = [
@@ -727,7 +728,7 @@ class BusScenarioTest(unittest.TestCase):
                 self.lost_replies = lost_replies
                 self.actions = [(3.0, self.set_target(**targets))]
                 self.run_loop(10)
-                self.assertGreaterEqual(len(self.sent), len(monitor.TARGETS))
+                self.assertGreaterEqual(len(self.sent), len(protocol.TARGETS))
                 self.assertEqual(self.writes(), [])
         for command in (
             *(self.set_target(med_exhaust_target=payload) for payload in ("34", "107", "55.5", "")),
@@ -850,7 +851,7 @@ class BusScenarioTest(unittest.TestCase):
         for lost, exhaust_speed in ((1, ["2100.0"]), (2, [])):
             with self.subTest(lost=lost):
                 self.setUp()
-                self.lost_replies = {monitor.Register.EXHAUST_FAN_SPEED: lost}
+                self.lost_replies = {protocol.Register.EXHAUST_FAN_SPEED: lost}
                 self.run_loop(65, poll_interval=60, writable=False)
                 self.assertEqual(self.published("exhaust_fan_speed"), exhaust_speed)
                 self.assertEqual(self.published("power_draw"), ["45.0"])
@@ -860,7 +861,7 @@ class BusScenarioTest(unittest.TestCase):
             (float(second), self.set_target(med_exhaust_target=str(50 + second % 2))) for second in range(3, 140)
         ]
         self.run_loop(140, poll_interval=60)
-        first, second = self.times_read(monitor.Register.POWER)
+        first, second = self.times_read(protocol.Register.POWER)
         self.assertLess(first, 75)
         self.assertLess(second - first, 75)
 
@@ -876,7 +877,7 @@ class BusScenarioTest(unittest.TestCase):
                 self.actions = [
                     (3.0, self.set_target(med_exhaust_target="59")),
                     (3.2, self.set_target(max_exhaust_target="90")),
-                    (3.2, lambda: self.requests.put(True)),
+                    (3.2, lambda: self.connection.refresh_requests.put(True)),
                     (3.3, set_online(False)),
                     (online_at, set_online(True)),
                     (event_at, self.connection.connect),
@@ -884,13 +885,13 @@ class BusScenarioTest(unittest.TestCase):
                 self.run_loop(60)
                 self.assertEqual((self.erv.registers["0822"], self.erv.registers["0f50"]), (59, 106))
                 self.assertEqual(self.reported_targets()[3], 59)
-                self.assertEqual(len(self.times_read(monitor.Register.POWER)), 1)
+                self.assertEqual(len(self.times_read(protocol.Register.POWER)), 1)
 
     def test_targets_are_read_every_ten_minutes(self) -> None:
         # A target that cannot be read must not cause more reads.
         self.lost_replies = {"0f50": ALWAYS}
         self.run_loop(640)
-        self.assertEqual(len(self.times_read(monitor.Register.MIN_SUPPLY_TARGET)), 2)
+        self.assertEqual(len(self.times_read(protocol.Register.MIN_SUPPLY_TARGET)), 2)
 
     def test_old_mode_is_cleared_and_cannot_be_changed(self) -> None:
         shown_before: list[str] = []
