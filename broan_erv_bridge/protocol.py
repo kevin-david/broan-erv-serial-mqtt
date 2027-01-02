@@ -51,7 +51,9 @@ MAX_HUMIDITY_PERCENT = 100
 HEADER_SIZE = 5
 TRAILER_SIZE = 2
 FRAME_OVERHEAD = HEADER_SIZE + TRAILER_SIZE
-REGISTER_HEADER_SIZE = 3
+COMMAND_SIZE = 1
+REGISTER_CODE_SIZE = 2
+REGISTER_HEADER = struct.Struct(f"<{REGISTER_CODE_SIZE}sB")
 SCALAR_SIZE = 4
 SECONDS_PER_DAY = 86400
 NO_WARNING = 0xFFFFFFFF
@@ -158,6 +160,11 @@ TARGET_BY_KEY = {FIELDS[register].key: register for register in TARGETS}
 TOUCHSCREEN_READINGS = {Register.TOUCHSCREEN_HUMIDITY, Register.TOUCHSCREEN_TEMPERATURE}
 
 
+def checksum(body: bytes) -> int:
+    # The sum including the checksum must equal 1 modulo 256.
+    return (1 - sum(body)) & BYTE_MASK
+
+
 def extract_frames(buffer: bytearray) -> Iterator[bytes]:
     while len(buffer) >= FRAME_OVERHEAD:
         if buffer[0] != FrameMarker.SYNC or buffer[FrameIndex.MARKER] != FrameMarker.SYNC:
@@ -167,7 +174,7 @@ def extract_frames(buffer: bytearray) -> Iterator[bytes]:
         if len(buffer) < end:
             return
         frame = bytes(buffer[:end])
-        if frame[-1] != FrameMarker.END or ((1 - sum(frame[:-TRAILER_SIZE])) & BYTE_MASK) != frame[-TRAILER_SIZE]:
+        if frame[-1] != FrameMarker.END or checksum(frame[:-TRAILER_SIZE]) != frame[-TRAILER_SIZE]:
             del buffer[0]
             continue
         del buffer[:end]
@@ -175,31 +182,48 @@ def extract_frames(buffer: bytearray) -> Iterator[bytes]:
 
 
 class DecodedFrame(msgspec.Struct):
+    target: int
+    sender: int
+    payload: bytes
+    command: int | None
     readings: Measurements = {}
     remaining_seconds: int | None = None
 
+    @property
+    def from_touchscreen(self) -> bool:
+        return self.sender == Address.TOUCHSCREEN and self.target == Address.ERV
 
-def decode_readings(frame: bytes) -> DecodedFrame:
-    touchscreen_write = (
-        frame[FrameIndex.TARGET] == Address.ERV
-        and frame[FrameIndex.SENDER] == Address.TOUCHSCREEN
-        and frame[HEADER_SIZE] == Command.WRITE
-    )
-    erv_reply = frame[FrameIndex.SENDER] == Address.ERV and frame[HEADER_SIZE] == Command.REPLY
+    @property
+    def write_register(self) -> str:
+        return self.payload[COMMAND_SIZE : COMMAND_SIZE + REGISTER_CODE_SIZE].hex()
+
+    @property
+    def requests_override(self) -> bool:
+        return self.payload == mode_write(RequestedMode.OVERRIDE)
+
+
+def decode_frame(frame: bytes) -> DecodedFrame:
+    payload = frame[HEADER_SIZE:-TRAILER_SIZE]
+    command = payload[0] if payload else None
+    # A handoff must be a standalone command.
+    if command in (Command.RELEASE, Command.TAKE) and len(payload) != COMMAND_SIZE:
+        command = None
+    decoded = DecodedFrame(frame[FrameIndex.TARGET], frame[FrameIndex.SENDER], payload, command)
+    touchscreen_write = decoded.from_touchscreen and command == Command.WRITE
+    erv_reply = decoded.sender == Address.ERV and command == Command.REPLY
     if not (touchscreen_write or erv_reply):
-        return DecodedFrame()
-    cursor = HEADER_SIZE + 1
-    decoded = DecodedFrame()
-    while cursor + REGISTER_HEADER_SIZE <= len(frame) - TRAILER_SIZE:
-        register_code = frame[cursor : cursor + 2].hex()
-        length = frame[cursor + 2]
-        end = cursor + REGISTER_HEADER_SIZE + length
-        if end > len(frame) - TRAILER_SIZE:
-            return DecodedFrame()
-        raw = frame[cursor + REGISTER_HEADER_SIZE : end]
+        return decoded
+    cursor = COMMAND_SIZE
+    while cursor + REGISTER_HEADER.size <= len(payload):
+        register_code, length = REGISTER_HEADER.unpack_from(payload, cursor)
+        value_start = cursor + REGISTER_HEADER.size
+        end = value_start + length
+        if end > len(payload):
+            break
+        raw = payload[value_start:end]
         cursor = end
         try:
-            register = Register(register_code)
+            register = Register(register_code.hex())
         except ValueError:
             continue
         if (register in TOUCHSCREEN_READINGS) != touchscreen_write:
@@ -231,10 +255,21 @@ def decode_readings(frame: bytes) -> DecodedFrame:
         else:
             continue
         decoded.readings[register] = value
-    return decoded if cursor == len(frame) - TRAILER_SIZE else DecodedFrame()
+    if cursor != len(payload):
+        decoded.readings.clear()
+        decoded.remaining_seconds = None
+    return decoded
 
 
 OVERRIDE_DURATION = "0122"
+
+
+def mode_write(mode: RequestedMode) -> bytes:
+    return bytes([Command.WRITE]) + mode.field()
+
+
+def register_read(register: Register) -> bytes:
+    return bytes([Command.READ]) + bytes.fromhex(register)
 
 
 def override_write(seconds: int) -> bytes:
@@ -244,7 +279,7 @@ def override_write(seconds: int) -> bytes:
 
 def probe_packet(payload: bytes) -> bytes:
     request = bytes((FrameMarker.SYNC, Address.ERV, Address.PROBE, FrameMarker.SYNC, len(payload))) + payload
-    return request + bytes(((1 - sum(request)) & BYTE_MASK, FrameMarker.END))
+    return request + bytes((checksum(request), FrameMarker.END))
 
 
 def airflow_write(pair: tuple[Register, Register], desired: dict[Register, float]) -> bytes:

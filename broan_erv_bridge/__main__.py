@@ -1,5 +1,6 @@
 """Start the bridge and drive its serial event loop."""
 
+import argparse
 import fcntl
 import os
 import queue
@@ -9,32 +10,54 @@ import termios
 import time
 import tty
 from contextlib import suppress
+from pathlib import Path
 
 import paho.mqtt.client as mqtt
 
 from .bus import BusController
 from .config import PROBE_COOLDOWN_SECONDS, DeviceSettings, PollingSettings, TargetSettings, load_settings
 from .mqtt import MqttConnection, Publisher, create_client
-from .protocol import BASE_MODE_EXPIRY, Address, FrameIndex, decode_readings, extract_frames
+from .protocol import BASE_MODE_EXPIRY, Address, decode_frame, extract_frames
 
+# Positions in the termios attribute list.
+CONTROL_FLAGS, INPUT_SPEED, OUTPUT_SPEED = 2, 4, 5
 RX_BUFFER_SIZE = 4096
 SERIAL_IDLE_TIMEOUT = 30
 # After a longer stall, the bridge does not know when the bytes in the serial buffer arrived.
 MAX_STALL = 0.001
 
 
+class Options(argparse.Namespace):
+    config: Path
+
+
+def open_serial_port(port: str, *, writable: bool) -> int:
+    access = os.O_RDWR if writable else os.O_RDONLY
+    fd = os.open(port, access | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(fd, termios.TIOCEXCL)
+        attributes = termios.tcgetattr(fd)
+        tty.cfmakeraw(attributes)
+        attributes[CONTROL_FLAGS] = (attributes[CONTROL_FLAGS] | termios.CLOCAL) & ~termios.HUPCL
+        attributes[INPUT_SPEED] = attributes[OUTPUT_SPEED] = termios.B38400
+        termios.tcsetattr(fd, termios.TCSAFLUSH, attributes)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def main() -> None:
-    settings, broker = load_settings()
+    parser = argparse.ArgumentParser(prog="python -m broan_erv_bridge", description=__doc__)
+    parser.add_argument("--config", type=Path, required=True, help="Bridge settings TOML file")
+    args = parser.parse_args(namespace=Options())
+    try:
+        settings, broker = load_settings(args.config)
+    except (OSError, ValueError) as error:
+        parser.error(f"cannot load settings from {args.config}: {error}")
     connection = MqttConnection()
     client = create_client(settings, broker, connection)
-    access = os.O_RDWR if settings.polling.enabled else os.O_RDONLY
-    fd = os.open(settings.serial.port, access | os.O_NOCTTY | os.O_NONBLOCK)
-    fcntl.ioctl(fd, termios.TIOCEXCL)
-    tty.setraw(fd)
-    attributes = termios.tcgetattr(fd)
-    attributes[2] = (attributes[2] | termios.CLOCAL) & ~termios.HUPCL
-    attributes[4] = attributes[5] = termios.B38400
-    termios.tcsetattr(fd, termios.TCSANOW, attributes)
+    fd = open_serial_port(settings.serial.port, writable=settings.polling.enabled)
     client.loop_start()
     run_bridge(client, fd, settings.device, settings.polling, connection, settings.writable_targets)
 
@@ -105,10 +128,10 @@ def run_bridge(
         buffer.extend(chunk)
         for frame in extract_frames(buffer):
             last_serial = now
-            decoded = decode_readings(frame)
+            decoded = decode_frame(frame)
             if polling.enabled:
-                controller.observe_frame(frame, now, decoded)
-            if frame[FrameIndex.TARGET] == Address.PROBE:
+                controller.observe_frame(decoded, now)
+            if decoded.target == Address.PROBE:
                 continue
             publisher.observe(decoded.readings, now)
         if stalled:

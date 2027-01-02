@@ -19,10 +19,18 @@ from unittest.mock import patch
 import msgspec
 import paho.mqtt.client as mqtt
 
-import monitor
-from broan_erv_bridge import bridge, bus, config, control, protocol
+from broan_erv_bridge import __main__ as bridge
+from broan_erv_bridge import bus, config, control, protocol
 from broan_erv_bridge.mqtt import MqttConnection
 
+# Keep the simulator's wire layout independent of the bridge decoder.
+FRAME_PAYLOAD = slice(5, -2)
+FIRST_REGISTER = slice(1, 3)
+SECOND_REGISTER = slice(8, 10)
+MODE_VALUE = 4
+WRITE_FIELDS = slice(1, None)
+READ_COMMAND = b"\x20"
+WRITE_COMMAND = b"\x40"
 ALWAYS = 1000
 DEVICE = config.DeviceSettings("attic", "Attic ERV", "Broan", "B160E75RS")
 LIMITS = config.TargetSettings(35, 106)
@@ -77,26 +85,45 @@ class SimulatedErv:
         return telemetry + packet(0x10, 0x12, b"\x04") + packet(0x12, 0x10, b"\x05")
 
     def answer(self, payload: bytes) -> bytes:
-        register = payload[1:3].hex()
-        if payload[0] == 0x20:
+        register = payload[FIRST_REGISTER].hex()
+        if payload.startswith(READ_COMMAND):
             return reading(0x13, register, self.registers[register])
         self.apply_write(payload)
-        return packet(0x13, 0x10, b"\x41" + payload[8:10] + payload[1:3])
+        return packet(0x13, 0x10, b"\x41" + payload[SECOND_REGISTER] + payload[FIRST_REGISTER])
 
     def apply_write(self, payload: bytes) -> None:
         if payload.startswith(bytes.fromhex("40012204")):
             self.mode = 5
             return
-        if payload[1:3].hex() == "0020":
-            self.base_mode = payload[4]
+        if payload[FIRST_REGISTER].hex() == "0020":
+            self.base_mode = payload[MODE_VALUE]
             return
-        for offset in (1, 8):
-            (value,) = struct.unpack("<f", payload[offset + 3 : offset + 7])
-            self.registers[payload[offset : offset + 2].hex()] = value
-        if payload[1:3].hex() == "0e50":
+        for register, length, value in struct.iter_unpack("<2sBf", payload[WRITE_FIELDS]):
+            if length != struct.calcsize("<f"):
+                raise ValueError("Invalid airflow field length")
+            self.registers[register.hex()] = value
+        if payload[FIRST_REGISTER].hex() == "0e50":
             # The B160E75RS resets MED by itself after a MAX write.
             for low, medium, high in (("0a50", "0622", "0e50"), ("0b50", "0822", "0f50")):
                 self.registers[medium] = self.registers[low] + 0.4 * (self.registers[high] - self.registers[low])
+
+
+class FrameTest(unittest.TestCase):
+    def test_only_standalone_commands_grant_a_handoff(self) -> None:
+        for release, take in (("04 00", "05"), ("04", "05 00"), ("", "05")):
+            controller = bus.BusController(None, MqttConnection())
+            controller.observe_frame(protocol.decode_frame(packet(0x10, 0x12, bytes.fromhex(release))), 1)
+            controller.observe_frame(protocol.decode_frame(packet(0x12, 0x10, bytes.fromhex(take))), 2)
+            self.assertIsNone(controller.handoff)
+
+    def test_truncated_reply_discards_prior_countdown_but_keeps_probe_address(self) -> None:
+        payload = bytes.fromhex("21 03 30 04 3c 00 00 00 07 20 04 05")
+        frame = protocol.decode_frame(packet(0x13, 0x10, payload))
+        self.assertEqual(frame.readings, {})
+        self.assertIsNone(frame.remaining_seconds)
+        controller = bus.BusController(None, MqttConnection())
+        controller.observe_frame(frame, 1)
+        self.assertTrue(controller.locked)
 
 
 class OverrideTest(unittest.TestCase):
@@ -179,7 +206,7 @@ model = "B160E75RS"
 port = "{os.ttyname(serial_port)}"
 {polling}"""
         )
-        process = subprocess.Popen([sys.executable, str(Path(monitor.__file__)), "--config", str(self.config)])
+        process = subprocess.Popen([sys.executable, "-m", "broan_erv_bridge", "--config", str(self.config)])
         self.addCleanup(stop_process, process)
         return process, master_fd
 
@@ -195,8 +222,8 @@ port = "{os.ttyname(serial_port)}"
             with suppress(BlockingIOError):
                 buffer.extend(os.read(master_fd, 4096))
             for frame in protocol.extract_frames(buffer):
-                payload = frame[5:-2]
-                if payload[0] == 0x40:
+                payload = frame[FRAME_PAYLOAD]
+                if payload.startswith(WRITE_COMMAND):
                     writes.append(payload)
                 os.write(master_fd, erv.answer(payload))
 
@@ -243,7 +270,7 @@ port = "{os.ttyname(serial_port)}"
         power = self.discovery("sensor", "power_draw")
         self.assertEqual(power["unit_of_measurement"], "W")
         corrupt = reading(0x12, "2350", 999)[:-1] + b"\x02"
-        incomplete = packet(0x12, 0x10, reading(0x12, "2350", 88)[5:-2] + b"\x05\x10")
+        incomplete = packet(0x12, 0x10, reading(0x12, "2350", 88)[FRAME_PAYLOAD] + b"\x05\x10")
         captured = bytes.fromhex("01 12 10 01 08 21 23 50 04 17 39 96 42 15 04")
         os.write(master_fd, corrupt + incomplete + reading(0x12, "2350", -1) + captured)
         self.wait_for(lambda: self.latest(str(power["state_topic"])) is not None)
@@ -358,11 +385,11 @@ class BusScenarioTest(unittest.TestCase):
         return b"".join(ready)
 
     def fake_write(self, _fd: int, data: bytes) -> int:
-        payload = data[5:-2]
+        payload = data[FRAME_PAYLOAD]
         self.assertEqual(data, packet(0x10, 0x13, payload))
         self.sent.append((self.now - self.start, payload))
         self.on_sent(payload)
-        register = payload[1:3].hex()
+        register = payload[FIRST_REGISTER].hex()
         answer = self.erv.answer(payload)
         if self.lost_replies.get(register, 0) > 0:
             self.lost_replies[register] -= 1
@@ -391,10 +418,10 @@ class BusScenarioTest(unittest.TestCase):
             )
 
     def times_read(self, register: protocol.Register) -> list[float]:
-        return [when for when, payload in self.sent if payload == b"\x20" + bytes.fromhex(register)]
+        return [when for when, payload in self.sent if payload == READ_COMMAND + bytes.fromhex(register)]
 
     def writes(self) -> list[bytes]:
-        return [payload for _, payload in self.sent if payload[0] == 0x40]
+        return [payload for _, payload in self.sent if payload.startswith(WRITE_COMMAND)]
 
     def published(self, name: str) -> list[str]:
         return [payload for topic, payload in self.client.published if topic.endswith(f"/{name}")]
@@ -536,7 +563,7 @@ class BusScenarioTest(unittest.TestCase):
             (10, lambda: self.countdown(113)),
             (10, lambda: self.override_command(b"off")),
         ]
-        with patch.object(bus, "override_write", release_before_write):
+        with patch.object(protocol, "override_write", release_before_write):
             self.run_loop(13)
         self.assertEqual(len(self.writes()), 1)
 
@@ -549,7 +576,7 @@ class BusScenarioTest(unittest.TestCase):
         self.actions = [(3, self.demand), (63, renew), (124, self.expire_override)]
         self.run_loop(128)
         self.assertEqual(len(self.writes()), 2)
-        self.assertGreaterEqual(max(t for t, payload in self.sent if payload[0] == 0x40), 124)
+        self.assertGreaterEqual(max(t for t, payload in self.sent if payload.startswith(WRITE_COMMAND)), 124)
 
     def test_stale_base_mode_does_not_block_target_reads(self) -> None:
         self.actions = [(9, self.stop_mode_reports), (15, self.demand)]
@@ -628,7 +655,7 @@ class BusScenarioTest(unittest.TestCase):
         self.actions = [(3, disconnect), (4, lambda: setattr(self.client, "online", True)), (8, reconnect)]
         self.run_loop(12)
         self.assertEqual(len(self.writes()), 1)
-        self.assertGreaterEqual(next(t for t, payload in self.sent if payload[0] == 0x40), 8)
+        self.assertGreaterEqual(next(t for t, payload in self.sent if payload.startswith(WRITE_COMMAND)), 8)
 
     def test_external_override_replaces_bridge_timer(self) -> None:
         def takeover() -> None:
@@ -656,7 +683,7 @@ class BusScenarioTest(unittest.TestCase):
         with patch.object(self.erv, "apply_write", return_value=None):
             self.run_loop(22)
         self.assertEqual(len(self.writes()), 2)
-        self.assertGreaterEqual([t for t, payload in self.sent if payload[0] == 0x40][1], 18)
+        self.assertGreaterEqual([t for t, payload in self.sent if payload.startswith(WRITE_COMMAND)][1], 18)
 
     def test_override_renewal_and_cancel(self) -> None:
         def renew() -> None:
@@ -790,7 +817,7 @@ class BusScenarioTest(unittest.TestCase):
 
     def test_reset_of_another_target_is_reported(self) -> None:
         def reset_min(payload: bytes) -> None:
-            if payload[0] == 0x40:
+            if payload.startswith(WRITE_COMMAND):
                 self.erv.registers["0b50"] = 40
 
         self.on_sent = reset_min
@@ -823,7 +850,7 @@ class BusScenarioTest(unittest.TestCase):
                 self.assertGreater(len(self.sent), 5)
                 for when, payload in self.sent:
                     age = when - max(handoff for handoff in self.handoffs if handoff <= when)
-                    self.assertLessEqual(age, 0.0061 if payload[0] == 0x40 else 0.0081)
+                    self.assertLessEqual(age, 0.0061 if payload.startswith(WRITE_COMMAND) else 0.0081)
 
     def test_change_without_a_safe_handoff_is_dropped(self) -> None:
         # Each wait ends too late for a write, but not for a read.
@@ -838,7 +865,7 @@ class BusScenarioTest(unittest.TestCase):
 
     def test_bridge_stops_transmitting_when_the_touchscreen_does_not_recover(self) -> None:
         def silence_touchscreen(payload: bytes) -> None:
-            if payload[0] == 0x40:
+            if payload.startswith(WRITE_COMMAND):
                 self.silent_until = self.now + 20
 
         self.on_sent = silence_touchscreen
