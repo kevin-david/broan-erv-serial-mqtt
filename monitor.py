@@ -667,12 +667,14 @@ class TimedOverride:
         self.reported = float("-inf")
 
     def observe(self, remaining: int, now: float) -> None:
+        previous = self.remaining
         self.remaining, self.reported = remaining, now
-        if not remaining and self.retry_at <= now < self.owned_until:
-            # An early zero after settling needs fresh demand before another start.
+        drift = abs(now + remaining - self.owned_until)
+        # A confirmed timer can expire a few seconds before our estimate.
+        expected_expiry = previous > 0 and drift <= TIMER_TOLERANCE_SECONDS
+        if not remaining and self.retry_at <= now < self.owned_until and not expected_expiry:
             self.release()
             return
-        drift = abs(now + remaining - self.owned_until)
         if remaining > MAX_OVERRIDE_SECONDS or (
             now >= self.retry_at and (not remaining or drift > TIMER_TOLERANCE_SECONDS)
         ):
