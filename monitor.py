@@ -555,21 +555,29 @@ def parse_override(payload: bytes, now: float, epoch: float) -> OverrideCommand:
     raise ValueError("Expected a future Unix timestamp within one day, off or release")
 
 
-class MqttConnection:
-    """Each successful connection gets its own latest command slot."""
-
+class MqttSession:
     def __init__(self) -> None:
-        self.session: deque[OverrideCommand] | None = None
+        self.overrides: deque[OverrideCommand] = deque(maxlen=1)
+
+
+class MqttConnection:
+    def __init__(self) -> None:
+        self.session: MqttSession | None = None
 
     def connect(self) -> None:
-        self.session = deque(maxlen=1)
+        self.session = MqttSession()
 
     def disconnect(self) -> None:
         self.session = None
 
     def receive_override(self, payload: bytes, now: float, epoch: float) -> None:
         if self.session is not None:
-            self.session.append(parse_override(payload, now, epoch))
+            command = parse_override(payload, now, epoch)
+            # Replace the slot so a later command cannot overwrite the release.
+            if command is OverrideAction.RELEASE:
+                self.session.overrides = deque(maxlen=1)
+            else:
+                self.session.overrides.append(command)
 
 
 class DeferredWrite(Enum):
@@ -594,24 +602,14 @@ class TimedOverride:
     """Only control a timer we started. A relay or wall control can take over."""
 
     def __init__(self) -> None:
-        self.until = self.owned_until = self.retry_at = 0.0
+        self.command: OverrideCommand = OverrideAction.RELEASE
+        self.owned_until = self.retry_at = 0.0
         self.remaining = 0
         self.reported = float("-inf")
-        self.cancel = False
 
     def release(self) -> None:
-        self.until = self.owned_until = 0
-        self.cancel = False
-
-    def request(self, command: OverrideCommand) -> None:
-        if command is OverrideAction.RELEASE:
-            self.release()
-        elif command is OverrideAction.OFF:
-            self.until = 0
-            self.cancel = True
-        else:
-            self.until = command.until
-            self.cancel = False
+        self.command = OverrideAction.RELEASE
+        self.owned_until = 0
 
     def observe(self, remaining: int, now: float) -> None:
         self.remaining, self.reported = remaining, now
@@ -624,12 +622,13 @@ class TimedOverride:
     def duration(self, mode: Reading | None, now: float) -> int:
         if self.reported < self.retry_at or now - self.reported > MODE_MAX_AGE:
             return 0
-        seconds = min(MAX_OVERRIDE_SECONDS, math.ceil(self.until - now))
-        if mode == ActiveMode.OVERRIDE:
-            if not (self.owned_until > now and 0 < self.remaining <= MAX_OVERRIDE_SECONDS):
-                return 0
-            if self.cancel and self.remaining > 1:
-                return 1
+        if self.command is OverrideAction.RELEASE:
+            return 0
+        owned = mode == ActiveMode.OVERRIDE and self.owned_until > now
+        if self.command is OverrideAction.OFF:
+            return 1 if owned and self.remaining > 1 else 0
+        seconds = min(MAX_OVERRIDE_SECONDS, math.ceil(self.command.until - now))
+        if owned:
             if seconds > 0 and seconds < self.remaining - TIMER_TOLERANCE_SECONDS:
                 return seconds
             if self.remaining > RENEW_AT_SECONDS or seconds <= self.remaining + TIMER_TOLERANCE_SECONDS:
@@ -722,10 +721,13 @@ class MeasurementRefresh:
         if self.limits is not None:
             self.next_target_read = min(self.next_target_read, now + TARGET_REREAD_DELAY)
 
+    def override_seconds(self, now: float) -> int:
+        if self.base_mode not in MODE_CODES or now - min(self.base_mode_at, self.mode_at) > MODE_MAX_AGE:
+            return 0
+        return self.override.duration(self.mode, now)
+
     def request_override(self, now: float) -> None:
-        if self.locked or self.busy or self.commands or self.base_mode not in MODE_CODES:
-            return
-        if self.override.duration(self.mode, now):
+        if not (self.locked or self.busy or self.commands) and self.override_seconds(now):
             self.for_targets = True
             self.writes = [DeferredWrite.OVERRIDE]
             self.start_reads((), now)
@@ -925,8 +927,8 @@ class MeasurementRefresh:
             return
         seconds = 0
         if self.writes and self.writes[0] is DeferredWrite.OVERRIDE:
-            seconds = self.override.duration(self.mode, now)
-            if not seconds or now - self.base_mode_at > MODE_MAX_AGE:
+            seconds = self.override_seconds(now)
+            if not seconds:
                 self.finish_refresh("Override request superseded")
                 return
         if self.writes and not self.pending and self.base_mode not in MODE_CODES:
@@ -1101,6 +1103,7 @@ def run_bridge(
     buffer = bytearray()
     refresh = MeasurementRefresh(commands, limits)
     session = None
+    overrides = None
     last_serial = last_wait = time.monotonic()
     next_poll = last_serial + PROBE_COOLDOWN_SECONDS if poll_interval else float("inf")
     last_publish: dict[Register, PublishedReading] = {}
@@ -1141,8 +1144,11 @@ def run_bridge(
                 print(f"Scheduled airflow and RPM: {refresh.status}", flush=True)
         if client.is_connected():
             if session is not None and session is connection.session:
-                if session:
-                    refresh.override.request(session.pop())
+                if overrides is not session.overrides:
+                    overrides = session.overrides
+                    refresh.override.release()
+                if overrides:
+                    refresh.override.command = overrides.pop()
                 refresh.request_override(now)
             refresh.request_targets(now)
         sample = refresh.advance_refresh(fd, time.monotonic(), buffer) or sample

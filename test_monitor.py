@@ -476,9 +476,40 @@ class BusScenarioTest(unittest.TestCase):
         payload = bytes.fromhex("21 03 30 04") + seconds.to_bytes(4, "little")
         self.events.append((self.now, lambda: packet(0x12, 0x10, payload)))
 
+    def override_command(self, command: bytes | int) -> None:
+        epoch = 1800000000 + self.now - self.start
+        match command:
+            case int(seconds):
+                payload = str(int(epoch) + seconds).encode()
+            case bytes():
+                payload = command
+        self.connection.receive_override(payload, self.now, epoch)
+
     def demand(self) -> None:
-        self.connection.receive_override(b"1800000120", self.now, 1800000000)
+        self.override_command(120)
         self.countdown(0)
+
+    def expire_override(self) -> None:
+        self.erv.mode = 4
+        self.countdown(0)
+
+    def test_release_then_renew_in_same_bus_cycle(self) -> None:
+        def renew() -> None:
+            self.countdown(60)
+            self.override_command(b"release")
+            self.override_command(120)
+
+        self.actions = [(3, self.demand), (63, renew), (124, self.expire_override)]
+        self.run_loop(128)
+        self.assertEqual(len(self.writes()), 2)
+        self.assertGreaterEqual(max(t for t, payload in self.sent if payload[0] == 0x40), 124)
+
+    def test_stale_base_mode_does_not_block_target_reads(self) -> None:
+        self.actions = [(9, self.stop_mode_reports), (15, self.demand)]
+        self.actions.extend((i, lambda: self.countdown(0)) for i in range(16, 40))
+        self.run_loop(40)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(len(self.times_read(monitor.Register.MIN_SUPPLY_TARGET)), 1)
 
     def test_override_reconnect(self) -> None:
         def disconnect() -> None:
@@ -501,7 +532,7 @@ class BusScenarioTest(unittest.TestCase):
                 (self.now, lambda: packet(0x10, 0x12, bytes.fromhex("40 01 22 04 1e 00 00 00 00 20 01 02")))
             )
             self.countdown(113)
-            self.connection.receive_override(b"off", self.now, 1800000007)
+            self.override_command(b"off")
 
         self.actions = [(3, self.demand), (10, takeover)]
         self.run_loop(13)
@@ -517,12 +548,12 @@ class BusScenarioTest(unittest.TestCase):
 
     def test_override_renewal_and_cancel(self) -> None:
         def renew() -> None:
-            self.connection.receive_override(b"1800000180", self.now, 1800000060)
+            self.override_command(120)
             self.countdown(60)
 
         def stop() -> None:
             self.countdown(113)
-            self.connection.receive_override(b"off", self.now, 1800000067)
+            self.override_command(b"off")
 
         self.actions = [(3, self.demand), (63, renew), (70, stop)]
         self.run_loop(74)
@@ -531,29 +562,26 @@ class BusScenarioTest(unittest.TestCase):
         self.assertEqual(self.writes(), [run, run, cancel])
 
     def test_override_yields_to_relay_or_release(self) -> None:
-        for remaining, command in ((4294966, b"off"), (1200, b"off"), (113, b"release")):
-            with self.subTest(remaining=remaining):
+        for remaining, command, delay in (
+            (4294966, b"off", 1),
+            (1200, b"off", 1),
+            (113, b"release", 1),
+            (113, b"release", 0),
+        ):
+            with self.subTest(remaining=remaining, delay=delay):
                 self.setUp()
 
-                def stop(remaining: int = remaining, command: bytes = command) -> None:
+                def takeover(remaining: int = remaining, command: bytes = command) -> None:
                     self.countdown(remaining)
-                    self.connection.receive_override(command, self.now, 1800000007)
+                    self.override_command(command)
 
-                self.actions = [
-                    (3, self.demand),
-                    (10, stop),
-                    (11, lambda: self.connection.receive_override(b"off", self.now, 1800000008)),
-                ]
+                self.actions = [(3, self.demand), (10, takeover), (10 + delay, lambda: self.override_command(b"off"))]
                 self.run_loop(13)
                 self.assertEqual(len(self.writes()), 1)
                 self.assertEqual(self.published("override_timer")[-1], str(remaining))
 
     def test_override_expires_without_new_demand(self) -> None:
-        def expired() -> None:
-            self.erv.mode = 4
-            self.countdown(0)
-
-        self.actions = [(3, self.demand), (63, lambda: self.countdown(60)), (124, expired)]
+        self.actions = [(3, self.demand), (63, lambda: self.countdown(60)), (124, self.expire_override)]
         self.run_loop(128)
         self.assertEqual(len(self.writes()), 1)
 
