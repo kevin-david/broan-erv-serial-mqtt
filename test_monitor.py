@@ -1,6 +1,5 @@
 import os
 import pty
-import queue
 import socket
 import struct
 import subprocess
@@ -164,8 +163,8 @@ class EndToEndTest(unittest.TestCase):
 
     def start_bridge(self, polling: str) -> tuple[subprocess.Popen[bytes], int]:
         """Return the program and the other end of its serial port."""
-        bus, serial_port = pty.openpty()
-        self.addCleanup(os.close, bus)
+        master_fd, serial_port = pty.openpty()
+        self.addCleanup(os.close, master_fd)
         self.addCleanup(os.close, serial_port)
         self.config.write_text(
             f"""
@@ -180,37 +179,37 @@ model = "B160E75RS"
 port = "{os.ttyname(serial_port)}"
 {polling}"""
         )
-        bridge = subprocess.Popen([sys.executable, str(Path(monitor.__file__)), "--config", str(self.config)])
-        self.addCleanup(stop_process, bridge)
-        return bridge, bus
+        process = subprocess.Popen([sys.executable, str(Path(monitor.__file__)), "--config", str(self.config)])
+        self.addCleanup(stop_process, process)
+        return process, master_fd
 
-    def run_bus(self, bus: int, erv: SimulatedErv, writes: list[bytes], stop: threading.Event) -> None:
+    def run_bus(self, master_fd: int, erv: SimulatedErv, writes: list[bytes], stop: threading.Event) -> None:
         buffer = bytearray()
-        os.set_blocking(bus, False)
+        os.set_blocking(master_fd, False)
         while not stop.is_set():
             for _ in range(2):
-                os.write(bus, erv.exchange())
+                os.write(master_fd, erv.exchange())
                 time.sleep(0.01)
-            os.write(bus, packet(0x12, 0x10, bytes.fromhex("21 03 30 04 00 00 00 00")) + erv.handoff())
+            os.write(master_fd, packet(0x12, 0x10, bytes.fromhex("21 03 30 04 00 00 00 00")) + erv.handoff())
             time.sleep(0.012)
             with suppress(BlockingIOError):
-                buffer.extend(os.read(bus, 4096))
+                buffer.extend(os.read(master_fd, 4096))
             for frame in protocol.extract_frames(buffer):
                 payload = frame[5:-2]
                 if payload[0] == 0x40:
                     writes.append(payload)
-                os.write(bus, erv.answer(payload))
+                os.write(master_fd, erv.answer(payload))
 
     def test_override_requires_polling(self) -> None:
-        bridge, _ = self.start_bridge(PASSIVE + "timed_override = true\n")
-        self.assertEqual(bridge.wait(timeout=3), 2)
+        process, _ = self.start_bridge(PASSIVE + "timed_override = true\n")
+        self.assertEqual(process.wait(timeout=3), 2)
 
     def test_home_assistant_controls_the_erv(self) -> None:
         erv = SimulatedErv()
         writes: list[bytes] = []
         stop = threading.Event()
-        bridge, bus = self.start_bridge(CONTROLS)
-        traffic = threading.Thread(target=self.run_bus, args=(bus, erv, writes, stop))
+        process, master_fd = self.start_bridge(CONTROLS)
+        traffic = threading.Thread(target=self.run_bus, args=(master_fd, erv, writes, stop))
         traffic.start()
         self.addCleanup(traffic.join)
         self.addCleanup(stop.set)
@@ -234,9 +233,9 @@ port = "{os.ttyname(serial_port)}"
         self.assertEqual(writes[-1], bytes.fromhex("40 01 22 04 78 00 00 00 00 20 01 02"))
 
         # Without the table, the controls go away and the targets are read-only sensors.
-        stop_process(bridge)
+        stop_process(process)
         self.received.clear()
-        _, bus = self.start_bridge(PASSIVE)
+        _, master_fd = self.start_bridge(PASSIVE)
         self.assertNotIn("command_topic", self.discovery("sensor", "med_exhaust_target"))
         for component in ("select/attic/mode", "number/attic/med_exhaust_target", "button/attic/refresh_airflow"):
             self.wait_for(lambda topic=f"homeassistant/{component}/config": self.latest(topic) == b"")
@@ -246,7 +245,7 @@ port = "{os.ttyname(serial_port)}"
         corrupt = reading(0x12, "2350", 999)[:-1] + b"\x02"
         incomplete = packet(0x12, 0x10, reading(0x12, "2350", 88)[5:-2] + b"\x05\x10")
         captured = bytes.fromhex("01 12 10 01 08 21 23 50 04 17 39 96 42 15 04")
-        os.write(bus, corrupt + incomplete + reading(0x12, "2350", -1) + captured)
+        os.write(master_fd, corrupt + incomplete + reading(0x12, "2350", -1) + captured)
         self.wait_for(lambda: self.latest(str(power["state_topic"])) is not None)
         self.assertEqual(self.latest(str(power["state_topic"])), b"75.11")
 
@@ -301,7 +300,6 @@ class BusScenarioTest(unittest.TestCase):
         self.end = self.now
         self.erv = SimulatedErv()
         self.client = RecordingClient()
-        self.requests: queue.Queue[bool] = queue.Queue(maxsize=1)
         self.connection = MqttConnection()
         self.connection.connect()
         # Each message is built when the bridge reads it, from the state of the ERV at that time.
@@ -387,9 +385,7 @@ class BusScenarioTest(unittest.TestCase):
                 self.client,
                 0,
                 DEVICE,
-                True,
-                poll_interval,
-                self.requests,
+                config.PollingSettings(enabled=True, interval_seconds=poll_interval),
                 self.connection,
                 LIMITS if writable else None,
             )
@@ -881,7 +877,7 @@ class BusScenarioTest(unittest.TestCase):
                 self.actions = [
                     (3.0, self.set_target(med_exhaust_target="59")),
                     (3.2, self.set_target(max_exhaust_target="90")),
-                    (3.2, lambda: self.requests.put(True)),
+                    (3.2, lambda: self.connection.refresh_requests.put(True)),
                     (3.3, set_online(False)),
                     (online_at, set_online(True)),
                     (event_at, self.connection.connect),

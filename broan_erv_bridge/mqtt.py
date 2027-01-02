@@ -47,17 +47,10 @@ def publish_target(client: mqtt.Client, device: DeviceSettings, key: str, value:
     return client.publish(device.last_reported_topic(key), payload, qos=1, retain=True)
 
 
-def publish_discovery(
-    client: mqtt.Client,
-    device: DeviceSettings,
-    reason: mqtt.ReasonCode,
-    poll_interval: int,
-    probes_enabled: bool,
-    limits: TargetSettings | None,
-) -> None:
-    if reason.is_failure:
-        print(f"MQTT connection refused: {reason}", file=sys.stderr, flush=True)
-        return
+def publish_discovery(client: mqtt.Client, settings: Settings) -> None:
+    device = settings.device
+    limits = settings.writable_targets
+    poll_interval = settings.polling.interval_seconds
     client.publish(device.availability_topic, "offline", qos=1, retain=True)
     device_info = {
         "identifiers": [device.id],
@@ -72,7 +65,7 @@ def publish_discovery(
             "unique_id": f"{device.id}_{key}",
             "device": device_info,
         }
-        if expiry is None:
+        if register in TARGETS:
             topic = device.last_reported_topic(key)
             config.update(
                 state_topic=topic,
@@ -125,7 +118,7 @@ def publish_discovery(
                 suggested_display_precision=0,
                 icon="mdi:weather-windy",
             )
-            if expiry is None:
+            if register in TARGETS:
                 config["entity_category"] = "diagnostic"
         elif register in MODE_OPTIONS:
             config.update(
@@ -154,7 +147,7 @@ def publish_discovery(
     client.publish(device.discovery_topic("select", "mode"), mode_config, qos=1, retain=True)
     button_config_topic = device.discovery_topic("button", "refresh_airflow")
     status_config_topic = device.discovery_topic("sensor", "probe_status")
-    if not probes_enabled:
+    if not settings.polling.enabled:
         client.publish(button_config_topic, b"", qos=1, retain=True)
         client.publish(status_config_topic, b"", qos=1, retain=True)
         return
@@ -191,6 +184,8 @@ class MqttConnection:
     def __init__(self) -> None:
         self.session: MqttSession | None = None
         self.lock = threading.Lock()
+        # A manual read can survive reconnects. Writes belong to a single session.
+        self.refresh_requests: queue.Queue[bool] = queue.Queue(maxsize=1)
 
     def connect(self) -> None:
         with self.lock:
@@ -215,13 +210,9 @@ class MqttConnection:
                 self.session.pending = command
 
 
-def create_client(
-    settings: Settings, broker: Broker, requests: queue.Queue[bool], connection: MqttConnection
-) -> mqtt.Client:
+def create_client(settings: Settings, broker: Broker, connection: MqttConnection) -> mqtt.Client:
     device = settings.device
     limits = settings.writable_targets
-    probes_enabled = settings.polling.enabled
-    poll_interval = settings.polling.interval_seconds
     username, password = settings.mqtt.username, settings.mqtt.password
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"{device.id}-serial-listener")
     if username is not None and username != "":
@@ -237,11 +228,13 @@ def create_client(
         reason: mqtt.ReasonCode,
         _properties: mqtt.Properties | None,
     ) -> None:
-        publish_discovery(client, device, reason, poll_interval, probes_enabled, limits)
-        if not reason.is_failure:
-            if settings.polling.timed_override:
-                client.subscribe(device.override_topic, qos=0)
-            connection.connect()
+        if reason.is_failure:
+            print(f"MQTT connection refused: {reason}", file=sys.stderr, flush=True)
+            return
+        publish_discovery(client, settings)
+        if settings.polling.timed_override:
+            client.subscribe(device.override_topic, qos=0)
+        connection.connect()
 
     def on_disconnect(
         _client: mqtt.Client,
@@ -263,14 +256,14 @@ def create_client(
         elif message.topic == device.refresh_topic:
             if message.payload == REFRESH_PAYLOAD.encode():
                 with suppress(queue.Full):
-                    requests.put_nowait(True)
+                    connection.refresh_requests.put_nowait(True)
         elif limits is not None:
             try:
                 connection.receive_setting(device, limits, message.topic, message.payload)
             except ValueError as error:
                 print(f"Command rejected: {error}", file=sys.stderr, flush=True)
 
-    if probes_enabled:
+    if settings.polling.enabled:
         client.on_message = on_message
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
@@ -293,16 +286,18 @@ class Publisher:
         self.last_online: float | None = None
         self.last_status: str | None = None
 
+    def _publish(self, register: Register, value: Reading, now: float) -> None:
+        key = FIELDS[register].key
+        if register in TARGETS:
+            published = publish_target(self.client, self.device, key, value)
+        else:
+            published = self.client.publish(self.device.reading_topic(key), str(value))
+        if published.rc == mqtt.MQTT_ERR_SUCCESS:
+            self.last_publish[register] = PublishedReading(now, value)
+
     def sample(self, sample: Measurements, now: float) -> None:
-        client, device = self.client, self.device
         for register, value in sample.items():
-            key = FIELDS[register].key
-            if register in TARGETS:
-                published = publish_target(client, device, key, value)
-            else:
-                published = client.publish(device.reading_topic(key), str(value))
-            if published.rc == mqtt.MQTT_ERR_SUCCESS:
-                self.last_publish[register] = PublishedReading(now, value)
+            self._publish(register, value, now)
 
     def clear_base_mode(self) -> None:
         # Home Assistant selects have no expiry.
@@ -327,22 +322,14 @@ class Publisher:
         ).rc == mqtt.MQTT_ERR_SUCCESS:
             self.last_online = now
         for register, value in readings.items():
-            field = FIELDS[register]
-            key = field.key
             previous = self.last_publish.get(register)
-            previous_time = previous.time if previous is not None else 0
-            previous_value = previous.value if previous is not None else None
-            if field.expiry is None:
-                if (value != previous_value or now - previous_time >= TARGET_INTERVAL) and publish_target(
-                    client, device, key, value
-                ).rc == mqtt.MQTT_ERR_SUCCESS:
-                    self.last_publish[register] = PublishedReading(now, value)
+            elapsed = now - (previous.time if previous else 0)
+            changed = previous is None or value != previous.value
+            if register in TARGETS:
+                due = changed or elapsed >= TARGET_INTERVAL
             else:
                 # Publish each timer change so a one-second cancellation is visible in Home Assistant.
-                changed_status = (
-                    register in MODE_OPTIONS or register in (Register.WARNING, Register.COUNTDOWN)
-                ) and value != previous_value
-                if (now - previous_time >= TELEMETRY_INTERVAL or changed_status) and client.publish(
-                    device.reading_topic(key), str(value)
-                ).rc == mqtt.MQTT_ERR_SUCCESS:
-                    self.last_publish[register] = PublishedReading(now, value)
+                status = register in MODE_OPTIONS or register in (Register.WARNING, Register.COUNTDOWN)
+                due = (changed and status) or elapsed >= TELEMETRY_INTERVAL
+            if due:
+                self._publish(register, value, now)
