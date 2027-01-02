@@ -295,7 +295,6 @@ class BusScenarioTest(unittest.TestCase):
         self.end = self.now
         self.erv = SimulatedErv()
         self.client = RecordingClient()
-        self.commands: monitor.SettingCommands = {}
         self.requests: queue.Queue[bool] = queue.Queue(maxsize=1)
         self.connection = monitor.MqttConnection()
         self.connection.connect()
@@ -383,7 +382,6 @@ class BusScenarioTest(unittest.TestCase):
                 poll_interval,
                 self.requests,
                 self.connection,
-                self.commands,
                 LIMITS if writable else None,
             )
 
@@ -406,12 +404,12 @@ class BusScenarioTest(unittest.TestCase):
     def set_target(self, **targets: str) -> Callable[[], None]:
         def send() -> None:
             for key, payload in targets.items():
-                monitor.queue_command(self.commands, DEVICE, LIMITS, DEVICE.target_topic(key), payload.encode())
+                self.connection.receive_setting(DEVICE, LIMITS, DEVICE.target_topic(key), payload.encode())
 
         return send
 
     def set_mode(self, mode: str) -> Callable[[], None]:
-        return lambda: monitor.queue_command(self.commands, DEVICE, LIMITS, DEVICE.mode_topic, mode.encode())
+        return lambda: self.connection.receive_setting(DEVICE, LIMITS, DEVICE.mode_topic, mode.encode())
 
     def stop_mode_reports(self) -> None:
         self.erv.reports_base_mode = False
@@ -444,6 +442,16 @@ class BusScenarioTest(unittest.TestCase):
         ]
         self.run_loop(23)
         self.assertEqual(self.writes(), [MED_WRITE, bytes.fromhex("40 00 20 01 09")])
+
+    def test_new_mode_keeps_its_place_ahead_of_airflow(self) -> None:
+        self.erv.registers.update({"0622": 63.4, "0822": 63.4})
+        self.actions = [
+            (3, self.set_mode("MAX")),
+            (3, self.set_target(med_supply_target="70", med_exhaust_target="55")),
+            (3, self.set_mode("MIN")),
+        ]
+        self.run_loop(23)
+        self.assertEqual(self.writes(), [bytes.fromhex("40 00 20 01 09"), MED_WRITE])
 
     def test_airflow_changes_reach_the_erv(self) -> None:
         self.erv.registers.update({"0622": 63.4, "0822": 63.4})
