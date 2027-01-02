@@ -214,7 +214,18 @@ class ActiveMode(StrEnum):
     OVERRIDE = "Override"
 
 
-MODE_CODES = {ActiveMode.MIN.value: 9, ActiveMode.MED.value: 11, ActiveMode.MAX.value: 10}
+class RequestedMode(IntEnum):
+    OVERRIDE = 2
+    MIN = 9
+    MAX = 10
+    MED = 11
+
+    def field(self) -> bytes:
+        value = bytes([self])
+        return bytes.fromhex(REQUESTED_MODE) + bytes([len(value)]) + value
+
+
+MODE_CODES = {mode.name: mode for mode in (RequestedMode.MIN, RequestedMode.MED, RequestedMode.MAX)}
 RUNNING_MODES = frozenset((*MODE_CODES, ActiveMode.OVERRIDE))
 MODE = {
     0: ActiveMode.IDLE,
@@ -584,12 +595,7 @@ class MqttConnection:
                 self.session.pending = command
 
 
-class DeferredWrite(Enum):
-    OVERRIDE = auto()
-
-
 OVERRIDE_DURATION = "0122"
-OVERRIDE_MODE_CODE = 2
 MAX_OVERRIDE_SECONDS = 120
 RENEW_AT_SECONDS = 60
 TIMER_TOLERANCE_SECONDS = 4
@@ -598,8 +604,7 @@ WRITE_SETTLE_SECONDS = 5
 
 def override_write(seconds: int) -> bytes:
     duration = bytes.fromhex(OVERRIDE_DURATION) + bytes([SCALAR_SIZE]) + seconds.to_bytes(SCALAR_SIZE, "little")
-    mode = bytes.fromhex(REQUESTED_MODE) + bytes([1, OVERRIDE_MODE_CODE])
-    return bytes([Command.WRITE]) + duration + mode
+    return bytes([Command.WRITE]) + duration + RequestedMode.OVERRIDE.field()
 
 
 class TimedOverride:
@@ -673,7 +678,8 @@ class MeasurementRefresh:
         self.answered = False
         self.for_targets = False
         self.changes: Measurements = {}
-        self.writes: list[bytes | DeferredWrite] = []
+        self.target_writes: list[bytes] = []
+        self.requested_mode: RequestedMode | None = None
         self.expected: Measurements = {}
         self.sample: Measurements = {}
         self.cancel_reason: str | None = None
@@ -684,8 +690,12 @@ class MeasurementRefresh:
         self.status: str | RefreshStatus = RefreshStatus.READY
 
     @property
+    def writing(self) -> bool:
+        return self.requested_mode is not None or bool(self.target_writes)
+
+    @property
     def busy(self) -> bool:
-        return bool(self.pending or self.writes)
+        return self.writing or bool(self.pending)
 
     def finish_refresh(self, status: str | RefreshStatus) -> None:
         if any(self.sample.get(register) != self.expected[register] for register in MED_TARGETS if self.expected):
@@ -693,7 +703,8 @@ class MeasurementRefresh:
         if self.for_targets:
             print(f"ERV settings: {status}", flush=True)
         self.pending.clear()
-        self.writes.clear()
+        self.target_writes.clear()
+        self.requested_mode = None
         self.sample.clear()
         self.changes = {}
         self.expected = {}
@@ -747,7 +758,7 @@ class MeasurementRefresh:
                 session.pending = None
         if not (self.locked or self.busy or self.commands) and self.override_seconds(now):
             self.for_targets = True
-            self.writes = [DeferredWrite.OVERRIDE]
+            self.requested_mode = RequestedMode.OVERRIDE
             self.start_reads((), now)
 
     def request_targets(self, now: float) -> None:
@@ -766,7 +777,7 @@ class MeasurementRefresh:
         if not ready:
             self.finish_refresh("Nothing changed; the ERV is not in a running mode")
         elif mode_code is not None:
-            self.writes = [bytes((Command.WRITE, *bytes.fromhex(REQUESTED_MODE), 1, mode_code))]
+            self.requested_mode = RequestedMode(mode_code)
             self.start_reads((), now)
         else:
             self.next_target_read = now + TARGET_READ_INTERVAL
@@ -781,7 +792,7 @@ class MeasurementRefresh:
 
     def complete_targets(self, now: float) -> Measurements | None:
         sample = self.sample.copy()
-        if self.writes:
+        if self.writing:
             status = "No eligible handoff for a write"
         elif self.expected:
             if sample.keys() != self.expected.keys():
@@ -801,7 +812,7 @@ class MeasurementRefresh:
                 status = f"Targets not changed; {error}"
             else:
                 if plan.writes:
-                    self.writes.extend(plan.writes)
+                    self.target_writes = plan.writes
                     self.expected = plan.expected
                     # Read all targets back, to find a reset of one that was not written.
                     self.start_reads(TARGETS, now)
@@ -854,14 +865,14 @@ class MeasurementRefresh:
             elif register == OVERRIDE_DURATION:
                 self.override.release()
             elif register == REQUESTED_MODE:
-                if payload[3:] == bytes([1, OVERRIDE_MODE_CODE]):
+                if payload[1:] == RequestedMode.OVERRIDE.field():
                     self.override.release()
                 print(f"Touchscreen wrote mode: {payload.hex(' ')}", flush=True)
                 # Drop only a mode change. MED must still be restored after a MAX write.
                 self.commands.pop(Register.BASE_MODE, None)
                 # The old base mode can be wrong until the next report.
                 self.base_mode = None
-                if self.writes and not self.pending and self.sent is None:
+                if self.requested_mode is not None and self.sent is None:
                     self.finish_refresh("Mode changed on touchscreen; request canceled")
         if sender == Address.ERV and target == Address.TOUCHSCREEN and payload[:1] == bytes((Command.REPLY,)):
             if self.touch_pending:
@@ -889,7 +900,7 @@ class MeasurementRefresh:
             and target == Address.PROBE
             and now - self.sent <= REPLY_TIMEOUT
         ):
-            if self.writes:
+            if self.writing:
                 self.answered = payload[:1] == bytes((Command.WRITE_ACK,))
             elif self.pending[0] in decoded:
                 self.sample[self.pending[0]] = decoded[self.pending[0]]
@@ -914,13 +925,12 @@ class MeasurementRefresh:
                 if self.cancel_reason is not None:
                     self.finish_refresh(self.cancel_reason)
                     return
-                if self.writes:
-                    # Never resend a write. For a target, the reads that follow show whether it worked.
-                    self.writes.pop(0)
-                    if not self.pending:
-                        # For a mode, the touchscreen reads the base mode about once a second.
-                        self.finish_refresh("Mode change accepted" if self.answered else "Mode change not acknowledged")
-                        return
+                if self.requested_mode is not None:
+                    self.finish_refresh("Mode change accepted" if self.answered else "Mode change not acknowledged")
+                    return
+                if self.target_writes:
+                    # Never resend a write. The reads that follow show whether it worked.
+                    self.target_writes.pop(0)
                 else:
                     register = self.pending.pop(0)
                     if not self.answered and self.retry is None:
@@ -944,19 +954,19 @@ class MeasurementRefresh:
             self.finish_refresh("No eligible handoff")
             return
         seconds = 0
-        if self.writes and self.writes[0] is DeferredWrite.OVERRIDE:
+        if self.requested_mode is RequestedMode.OVERRIDE:
             seconds = self.override_seconds(now)
             if not seconds:
                 self.finish_refresh("Override request superseded")
                 return
-        if self.writes and not self.pending and self.base_mode not in MODE_CODES:
+        if self.requested_mode is not None and self.base_mode not in MODE_CODES:
             self.finish_refresh("Nothing changed; the ERV is in standby or its base mode is not known")
             return
         # MED must be restored after a MAX write, even if the ERV is now idle.
-        restoring = len(self.writes) == 1 and not self.changes.keys().isdisjoint(MAX_TARGETS)
+        restoring = len(self.target_writes) == 1 and not self.changes.keys().isdisjoint(MAX_TARGETS)
         if (
             self.handoff is None
-            or (self.writes and not restoring and self.mode not in RUNNING_MODES)
+            or (self.writing and not restoring and self.mode not in RUNNING_MODES)
             or now - self.mode_at > MODE_MAX_AGE
             or self.touch_reads < RECOVERY_EXCHANGES
             or self.touch_pending
@@ -964,9 +974,10 @@ class MeasurementRefresh:
             or time.monotonic() - self.handoff < HANDOFF_MIN_AGE
         ):
             return
-        if self.writes:
-            write = self.writes[0]
-            payload = override_write(seconds) if write is DeferredWrite.OVERRIDE else write
+        if self.requested_mode is not None:
+            payload = override_write(seconds) if seconds else bytes([Command.WRITE]) + self.requested_mode.field()
+        elif self.target_writes:
+            payload = self.target_writes[0]
         else:
             payload = bytes((Command.READ,)) + bytes.fromhex(self.pending[0])
         request = bytes((FrameMarker.SYNC, Address.ERV, Address.PROBE, FrameMarker.SYNC, len(payload))) + payload
@@ -981,14 +992,14 @@ class MeasurementRefresh:
                 ):
                     return
                 # Include time spent waiting for the lock in the handoff window.
-                max_age = WRITE_HANDOFF_MAX_AGE if self.writes else HANDOFF_MAX_AGE
+                max_age = WRITE_HANDOFF_MAX_AGE if self.writing else HANDOFF_MAX_AGE
                 if select.select([fd], [], [], 0)[0] or time.monotonic() - self.handoff > max_age:
                     return
                 written = os.write(fd, packet)
         except OSError:
             written = 0
         if written == len(packet):
-            if self.writes:
+            if self.writing:
                 # MED must get its own time after a MAX write resets it.
                 self.deadline = now + REFRESH_TIMEOUT
                 self.status = "Writing settings"

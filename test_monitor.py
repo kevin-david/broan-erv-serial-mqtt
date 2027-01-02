@@ -546,15 +546,16 @@ class BusScenarioTest(unittest.TestCase):
 
     def test_external_override_replaces_bridge_timer(self) -> None:
         def takeover() -> None:
-            self.events.append(
-                (self.now, lambda: packet(0x10, 0x12, bytes.fromhex("40 01 22 04 1e 00 00 00 00 20 01 02")))
-            )
+            self.events.append((self.now, lambda: packet(0x10, 0x12, payload)))
             self.countdown(113)
             self.override_command(b"off")
 
-        self.actions = [(3, self.demand), (10, takeover)]
-        self.run_loop(13)
-        self.assertEqual(len(self.writes()), 1)
+        for payload in (bytes.fromhex("40 01 22 04 1e 00 00 00 00 20 01 02"), bytes.fromhex("40 00 20 01 02")):
+            with self.subTest(payload=payload.hex()):
+                self.setUp()
+                self.actions = [(3, self.demand), (10, takeover)]
+                self.run_loop(13)
+                self.assertEqual(len(self.writes()), 1)
 
     def test_unexpected_short_countdown_stops_renewal(self) -> None:
         for when in (7, 10):
