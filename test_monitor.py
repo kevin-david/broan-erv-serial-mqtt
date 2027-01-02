@@ -29,6 +29,7 @@ MED_WRITE = bytes.fromhex("40 06 22 04 00 00 8c 42 08 22 04 00 00 5c 42")
 CONTROLS = """
 [polling]
 enabled = true
+timed_override = true
 interval_seconds = 0
 [writable_targets]
 lowest_cfm = 35
@@ -98,46 +99,10 @@ class SimulatedErv:
 
 
 class OverrideTest(unittest.TestCase):
-    def test_deadline_renewal_and_loss_of_heartbeat(self) -> None:
-        timer = monitor.TimedOverride()
-        timer.request(monitor.parse_override(b"1800000120", 100, 1800000000))
-        timer.observe(0, 100)
-        self.assertEqual(timer.duration("MED", 100), 120)
-        timer.sent(120, 100)
-        timer.observe(60, 160)
-        self.assertEqual(timer.duration("Override", 160), 0)
-        timer.request(monitor.parse_override(b"1800000180", 160, 1800000060))
-        self.assertEqual(timer.duration("Override", 160), 120)
-        timer.sent(120, 160)
-        timer.observe(0, 281)
-        self.assertEqual(timer.duration("MED", 281), 0)
-
-    def test_cancel_owned_only(self) -> None:
-        for value, expected in [(70, 1), (1200, 0), (4294966, 0), (0, 0)]:
-            timer = monitor.TimedOverride()
-            timer.sent(120, 100)
-            timer.observe(value, 150)
-            timer.request(monitor.parse_override(b"off", 150, 0))
-            self.assertEqual(timer.duration("Override", 150), expected)
-            self.assertEqual(timer.duration("Override", 155), 0)
-            timer.request(monitor.parse_override(b"release", 150, 0))
-            self.assertEqual(timer.duration("Override", 150), 0)
-
-    def test_bad_deadline_and_external_override(self) -> None:
-        timer = monitor.TimedOverride()
+    def test_reject_invalid_or_expired_deadlines(self) -> None:
         for invalid in (b"on", b"0", b"1800000000", b"1900000000"):
             with self.assertRaises(ValueError):
-                timer.request(monitor.parse_override(invalid, 100, 1800000000))
-        timer.request(monitor.parse_override(b"1800000300", 100, 1800000000))
-        timer.observe(30, 101)
-        self.assertEqual(timer.duration("Override", 101), 0)
-        timer.observe(0, 130)
-        self.assertEqual(timer.duration("Idle", 130), 0)
-        self.assertEqual(timer.duration("MED", 135), 0)
-
-    def test_countdown(self) -> None:
-        frame = packet(0x12, 0x10, bytes.fromhex("21 03 30 04 36 89 41 00"))
-        self.assertEqual(monitor.decode_readings(frame), {monitor.Register.COUNTDOWN: 4294966})
+                monitor.parse_override(invalid, 100, 1800000000)
 
 
 class EndToEndTest(unittest.TestCase):
@@ -218,7 +183,7 @@ port = "{os.ttyname(serial_port)}"
             for _ in range(2):
                 os.write(bus, erv.exchange())
                 time.sleep(0.01)
-            os.write(bus, erv.handoff())
+            os.write(bus, packet(0x12, 0x10, bytes.fromhex("21 03 30 04 00 00 00 00")) + erv.handoff())
             time.sleep(0.012)
             with suppress(BlockingIOError):
                 buffer.extend(os.read(bus, 4096))
@@ -251,6 +216,10 @@ port = "{os.ttyname(serial_port)}"
         )
         self.assertEqual(writes[0], bytes.fromhex("40 00 20 01 09"))
         self.assertEqual((erv.base_mode, erv.registers["0622"], erv.registers["0822"]), (9, 70, 60))
+
+        self.home_assistant.publish("erv/attic/override_until", str(int(time.time()) + 300))
+        self.wait_for(lambda: erv.mode == 5)
+        self.assertEqual(writes[-1], bytes.fromhex("40 01 22 04 78 00 00 00 00 20 01 02"))
 
         # Without the table, the controls go away and the targets are read-only sensors.
         stop_process(bridge)
@@ -526,11 +495,6 @@ class BusScenarioTest(unittest.TestCase):
         self.assertEqual(len(self.writes()), 1)
         self.assertGreaterEqual(next(t for t, payload in self.sent if payload[0] == 0x40), 8)
 
-    def test_override_after_connect(self) -> None:
-        self.actions = [(3, self.connection.connect), (3, self.demand)]
-        self.run_loop(7)
-        self.assertEqual(len(self.writes()), 1)
-
     def test_external_override_replaces_bridge_timer(self) -> None:
         def takeover() -> None:
             self.events.append(
@@ -551,16 +515,47 @@ class BusScenarioTest(unittest.TestCase):
                 self.run_loop(13)
                 self.assertEqual(len(self.writes()), 1)
 
-    def test_serial_override(self) -> None:
+    def test_override_renewal_and_cancel(self) -> None:
+        def renew() -> None:
+            self.connection.receive_override(b"1800000180", self.now, 1800000060)
+            self.countdown(60)
+
         def stop() -> None:
             self.countdown(113)
-            self.connection.receive_override(b"off", self.now, 1800000007)
+            self.connection.receive_override(b"off", self.now, 1800000067)
 
-        self.actions = [(3, self.demand), (10, stop)]
-        self.run_loop(13)
-        self.assertEqual(
-            self.writes(), [bytes.fromhex("400122047800000000200102"), bytes.fromhex("400122040100000000200102")]
-        )
+        self.actions = [(3, self.demand), (63, renew), (70, stop)]
+        self.run_loop(74)
+        run = bytes.fromhex("40 01 22 04 78 00 00 00 00 20 01 02")
+        cancel = bytes.fromhex("40 01 22 04 01 00 00 00 00 20 01 02")
+        self.assertEqual(self.writes(), [run, run, cancel])
+
+    def test_override_yields_to_relay_or_release(self) -> None:
+        for remaining, command in ((4294966, b"off"), (1200, b"off"), (113, b"release")):
+            with self.subTest(remaining=remaining):
+                self.setUp()
+
+                def stop(remaining: int = remaining, command: bytes = command) -> None:
+                    self.countdown(remaining)
+                    self.connection.receive_override(command, self.now, 1800000007)
+
+                self.actions = [
+                    (3, self.demand),
+                    (10, stop),
+                    (11, lambda: self.connection.receive_override(b"off", self.now, 1800000008)),
+                ]
+                self.run_loop(13)
+                self.assertEqual(len(self.writes()), 1)
+                self.assertEqual(self.published("override_timer")[-1], str(remaining))
+
+    def test_override_expires_without_new_demand(self) -> None:
+        def expired() -> None:
+            self.erv.mode = 4
+            self.countdown(0)
+
+        self.actions = [(3, self.demand), (63, lambda: self.countdown(60)), (124, expired)]
+        self.run_loop(128)
+        self.assertEqual(len(self.writes()), 1)
 
     def test_unsafe_changes_are_not_written(self) -> None:
         scenarios: tuple[tuple[str, dict[str, str], dict[str, float], dict[str, int]], ...] = (
