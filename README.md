@@ -29,10 +29,12 @@ Set `serial.port` in `settings.toml` to the adapter's path. Use a stable path un
 Set `mqtt.url` to the broker URL. Use `mqtts://` if the broker supports TLS. Set `mqtt.username` and `mqtt.password` if the broker requires them. Keep the file private. Give each bridge on the same broker a distinct `device.id`. Changing the ID creates new Home Assistant entities.
 
 ```sh
-uv run --locked python monitor.py --config settings.toml
+uv run --locked python -m broan_erv_bridge.bridge --config settings.toml
 ```
 
 Enable MQTT in Home Assistant and look for the device under the MQTT integration. On the touchscreen home screen, the bridge can see the mode, intake temperature, controller temperature and humidity, and some diagnostics. Open the airflow adjustment screen to see actual airflow and the last reported airflow targets.
+
+Existing services can keep running `python monitor.py --config settings.toml`. Deploy the `broan_erv_bridge/` directory alongside `monitor.py` when upgrading.
 
 The [sample systemd unit](broan-erv-monitor.service.example) uses the same settings file. Adjust its user and paths for your installation.
 

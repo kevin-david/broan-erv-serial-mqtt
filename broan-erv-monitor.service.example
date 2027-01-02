@@ -1,5 +1,5 @@
 [Unit]
-Description=Broan ERV MQTT Monitor
+Description=Broan ERV MQTT Bridge
 After=network-online.target
 Wants=network-online.target
 
